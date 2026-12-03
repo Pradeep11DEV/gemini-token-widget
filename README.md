@@ -7,9 +7,7 @@
 
 A lightweight, real-time Windows desktop widget for monitoring **Gemini model token usage** across local **Antigravity** (`~/.gemini/antigravity`) and **Gemini CLI** (`~/.gemini/tmp`) sessions — featuring **Total**, **Today**, and configurable **Last X Hours** counters, live multi-theme customization, switchable **Bar / Line / Pie / Donut** graphs, and one-click drill-downs by **Session**, **Models**, and **Project**.
 
-<!-- Add a screenshot in docs/screenshot.png after publishing if desired:
-![Gemini Token Widget](docs/screenshot.png)
--->
+![Gemini Token Usage Desktop Widget](docs/widget-preview.png)
 
 ---
 
