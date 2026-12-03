@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import tkinter as tk
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from .models import HourlyBucket, format_exact, format_model_name, format_tokens
 from .ui_theme import FONT_FAMILY, FONT_MONO, ThemePalette, font_spec, get_model_color
+
+if TYPE_CHECKING:
+    import tkinter as tk
 
 
 @dataclass
@@ -289,7 +291,7 @@ def draw_pie_or_donut_chart(
                 fill=col,
                 outline=theme.bg_card,
                 width=1.5,
-                style=tk.PIESLICE,
+                style="pieslice",
             )
         # Note: Tk arc with negative extent sweeps clockwise from start_deg
         ccw_start = (start_deg - extent) % 360.0

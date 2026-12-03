@@ -34,6 +34,14 @@ _PBTXT_TITLE_RE = re.compile(r'title\s*:\s*"((?:[^"\\]|\\.)*)"')
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 
 
+def _any_basename(path_str: str) -> str:
+    """Return final folder/file component across both Windows and POSIX separators."""
+    trimmed = (path_str or "").strip().rstrip("\\/")
+    if not trimmed:
+        return ""
+    return re.split(r"[\\/]", trimmed)[-1] or trimmed
+
+
 def _decode_workspace_uri(raw_uri: str) -> Tuple[str, str]:
     """Extract (project_name, clean_path) from workspace_uris field."""
     text = (raw_uri or "").strip()
@@ -63,7 +71,7 @@ def _decode_workspace_uri(raw_uri: str) -> Tuple[str, str]:
     else:
         clean_path = os.path.normpath(unquote(first))
 
-    name = os.path.basename(clean_path.rstrip("\\/")) or clean_path
+    name = _any_basename(clean_path) or clean_path
     return name, clean_path
 
 
@@ -495,7 +503,7 @@ class UsageDataEngine:
 
                 # Attach CLI session metadata
                 proj_path = self._cli_projects_by_slug.get(project_slug, project_slug)
-                proj_name = os.path.basename(proj_path.rstrip("\\/")) or project_slug
+                proj_name = _any_basename(proj_path) or project_slug
                 self._db_metadata[session_id] = SessionMetadata(
                     session_id=session_id,
                     source="gemini-cli",

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import tkinter as tk
-from typing import Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
+
+if TYPE_CHECKING:
+    import tkinter as tk
 
 
 FONT_FAMILY = "Segoe UI"
@@ -220,6 +222,9 @@ class HoverTooltip:
         delay_ms: int = 320,
         theme: Optional[ThemePalette] = None,
     ) -> None:
+        import tkinter as tk
+
+        self._tk = tk
         self.widget = widget
         self.text = text
         self.delay_ms = delay_ms
@@ -249,7 +254,7 @@ class HoverTooltip:
             try:
                 self._tip_label.configure(text=text)
                 self._reposition()
-            except tk.TclError:
+            except self._tk.TclError:
                 pass
 
     def _reposition(self) -> None:
@@ -270,7 +275,7 @@ class HoverTooltip:
         if self._hide_after_id is not None:
             try:
                 self.widget.after_cancel(self._hide_after_id)
-            except tk.TclError:
+            except self._tk.TclError:
                 pass
             self._hide_after_id = None
         if self._tip_win is not None:
@@ -285,7 +290,7 @@ class HoverTooltip:
         if self._hide_after_id is not None:
             try:
                 self.widget.after_cancel(self._hide_after_id)
-            except tk.TclError:
+            except self._tk.TclError:
                 pass
         self._hide_after_id = self.widget.after(40, self._hide)
 
@@ -293,13 +298,14 @@ class HoverTooltip:
         if self._after_id is not None:
             try:
                 self.widget.after_cancel(self._after_id)
-            except tk.TclError:
+            except self._tk.TclError:
                 pass
             self._after_id = None
 
     def _show(self) -> None:
         if not self.text or self._tip_win is not None:
             return
+        tk = self._tk
         try:
             _ = self.widget.winfo_pointerx()
         except tk.TclError:
@@ -329,13 +335,13 @@ class HoverTooltip:
         if self._hide_after_id is not None:
             try:
                 self.widget.after_cancel(self._hide_after_id)
-            except tk.TclError:
+            except self._tk.TclError:
                 pass
             self._hide_after_id = None
         if self._tip_win is not None:
             try:
                 self._tip_win.destroy()
-            except tk.TclError:
+            except self._tk.TclError:
                 pass
             self._tip_win = None
             self._tip_label = None

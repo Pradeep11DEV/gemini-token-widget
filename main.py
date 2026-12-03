@@ -10,7 +10,6 @@ import sys
 from gemini_monitor.config import WidgetConfig
 from gemini_monitor.models import format_exact, format_tokens
 from gemini_monitor.sources import UsageDataEngine
-from gemini_monitor.widget_app import GeminiTokenWidgetApp
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -132,6 +131,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"({m.metrics.total.turns} turns)"
             )
         return 0
+
+    from gemini_monitor.widget_app import GeminiTokenWidgetApp
 
     app = GeminiTokenWidgetApp(
         engine=engine,

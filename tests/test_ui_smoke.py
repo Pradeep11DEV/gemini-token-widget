@@ -15,6 +15,16 @@ from gemini_monitor.config import WidgetConfig
 from gemini_monitor.sources import UsageDataEngine
 
 
+def _can_run_tk_gui() -> bool:
+    if sys.platform != "win32" and not os.environ.get("DISPLAY"):
+        return False
+    try:
+        import tkinter  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 class TestWidgetUISmoke(unittest.TestCase):
     def test_chart_hit_testing(self) -> None:
         rect = ChartHitRegion(kind="rect", x0=10, y0=5, x1=30, y1=50, tooltip="bar1")
@@ -37,8 +47,8 @@ class TestWidgetUISmoke(unittest.TestCase):
         self.assertEqual(hit_test([wedge], 105, 95), "")
 
     @unittest.skipUnless(
-        sys.platform == "win32" or bool(os.environ.get("DISPLAY")),
-        "GUI smoke test requires Windows or an X11 DISPLAY",
+        _can_run_tk_gui(),
+        "GUI smoke test requires Tkinter and Windows or an X11 DISPLAY",
     )
     def test_widget_detail_settings_themes_and_charts_render_cleanly(self) -> None:
         from gemini_monitor.widget_app import GeminiTokenWidgetApp
