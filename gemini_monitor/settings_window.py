@@ -7,7 +7,12 @@ from typing import Callable, Dict, Optional
 
 from .config import WidgetConfig
 from .ui_theme import THEMES, ThemePalette, font_spec, get_theme
-from .win32_utils import apply_win11_style
+from .win32_utils import (
+    IS_WINDOWS,
+    apply_win11_style,
+    is_windows_autostart_enabled,
+    set_windows_autostart,
+)
 
 
 class SettingsWindow:
@@ -18,10 +23,12 @@ class SettingsWindow:
         parent: tk.Tk,
         config: WidgetConfig,
         on_apply: Callable[[bool, bool], None],  # (retheme, refresh_data)
+        on_set_autostart: Optional[Callable[[bool], bool]] = None,
     ) -> None:
         self.parent = parent
         self.config = config
         self.on_apply = on_apply
+        self.on_set_autostart = on_set_autostart
         self.win: Optional[tk.Toplevel] = None
         self._mode_buttons: Dict[str, tk.Button] = {}
         self._theme_buttons: Dict[str, tk.Frame] = {}
@@ -34,6 +41,9 @@ class SettingsWindow:
         self._font_lbl: Optional[tk.Label] = None
         self._subagents_var = tk.BooleanVar(value=config.group_subagents)
         self._untagged_var = tk.BooleanVar(value=config.show_untagged)
+        self._autostart_var = tk.BooleanVar(
+            value=(is_windows_autostart_enabled() or config.start_with_windows)
+        )
 
     def is_open(self) -> bool:
         return self.win is not None and self.win.winfo_exists()
@@ -93,8 +103,8 @@ class SettingsWindow:
             font=font_spec(f, -1),
         ).pack(side="right")
 
-        # 1. Window Placement Mode
-        sec1 = self._section(body, t, f, "WINDOW PLACEMENT")
+        # 1. Window Placement Mode & Startup
+        sec1 = self._section(body, t, f, "WINDOW PLACEMENT & STARTUP")
         mode_row = tk.Frame(sec1, bg=t.bg_card)
         mode_row.pack(fill="x")
         self._mode_buttons.clear()
@@ -115,6 +125,28 @@ class SettingsWindow:
             )
             btn.pack(side="left", padx=(0, 6))
             self._mode_buttons[mid] = btn
+
+        if IS_WINDOWS:
+            self._autostart_var.set(
+                is_windows_autostart_enabled() or self.config.start_with_windows
+            )
+            startup_row = tk.Frame(sec1, bg=t.bg_card)
+            startup_row.pack(fill="x", pady=(8, 0))
+            tk.Checkbutton(
+                startup_row,
+                text="Start automatically when Windows starts",
+                variable=self._autostart_var,
+                command=self._toggle_autostart,
+                bg=t.bg_card,
+                fg=t.text_secondary,
+                selectcolor=t.bg_elevated,
+                activebackground=t.bg_card,
+                activeforeground=t.text_primary,
+                font=font_spec(f, -1),
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
+            ).pack(side="left")
 
         # 2. Theme Presets
         sec2 = self._section(body, t, f, "THEME")
@@ -455,6 +487,8 @@ class SettingsWindow:
             self._font_lbl.configure(text=f"{self.config.font_size} pt")
         if self._opacity_lbl is not None:
             self._opacity_lbl.configure(text=f"{int(round(self.config.opacity * 100))}%")
+        if IS_WINDOWS:
+            self._autostart_var.set(is_windows_autostart_enabled())
 
     def _set_window_mode(self, mode: str) -> None:
         self.config.set_window_mode(mode)
@@ -517,6 +551,18 @@ class SettingsWindow:
         self.config.show_untagged = bool(self._untagged_var.get())
         self.config.save()
         self.on_apply(False, True)
+
+    def _toggle_autostart(self) -> None:
+        wanted = bool(self._autostart_var.get())
+        if self.on_set_autostart is not None:
+            ok = self.on_set_autostart(wanted)
+        else:
+            ok = set_windows_autostart(wanted)
+            if ok:
+                self.config.start_with_windows = wanted
+                self.config.save()
+        if not ok:
+            self._autostart_var.set(is_windows_autostart_enabled())
 
     def _reset_defaults(self) -> None:
         defaults = WidgetConfig()

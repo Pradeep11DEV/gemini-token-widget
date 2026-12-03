@@ -30,7 +30,9 @@ from .win32_utils import (
     apply_win11_style,
     apply_window_mode,
     enable_dpi_awareness,
+    is_windows_autostart_enabled,
     send_window_to_bottom,
+    set_windows_autostart,
 )
 
 
@@ -81,6 +83,7 @@ class GeminiTokenWidgetApp:
             parent=self.root,
             config=self.config,
             on_apply=self._on_settings_applied,
+            on_set_autostart=self.set_autostart,
         )
         self.detail_win = DetailedAnalyticsWindow(
             parent=self.root,
@@ -108,6 +111,8 @@ class GeminiTokenWidgetApp:
                 on_reset_pos=lambda: self.root.after(0, self.reset_position),
                 on_exit=lambda: self.root.after(0, self.quit),
                 get_window_mode_fn=lambda: self.config.window_mode,
+                on_toggle_autostart=lambda: self.root.after(0, self.toggle_autostart),
+                is_autostart_fn=self.is_autostart_enabled,
             )
             self._tray.start()
 
@@ -734,6 +739,21 @@ class GeminiTokenWidgetApp:
 
     def open_settings(self) -> None:
         self.settings_win.open_or_focus()
+
+    def is_autostart_enabled(self) -> bool:
+        return is_windows_autostart_enabled()
+
+    def set_autostart(self, enabled: bool) -> bool:
+        ok = set_windows_autostart(enabled)
+        if ok:
+            self.config.start_with_windows = enabled
+            self._save_config()
+            if self.settings_win.is_open():
+                self.settings_win._sync_values()
+        return ok
+
+    def toggle_autostart(self) -> None:
+        self.set_autostart(not self.is_autostart_enabled())
 
     def _on_settings_applied(self, retheme: bool, refresh_data: bool) -> None:
         t = get_theme(self.config.theme)

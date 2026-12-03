@@ -6,12 +6,19 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from gemini_monitor.config import WidgetConfig
 from gemini_monitor.models import format_model_name, format_tokens, parse_timestamp
 from gemini_monitor.sources import UsageDataEngine
+from gemini_monitor.win32_utils import (
+    default_autostart_command,
+    is_windows_autostart_enabled,
+    set_windows_autostart,
+)
 
 
 class TestFormattingAndTimestamps(unittest.TestCase):
@@ -292,6 +299,7 @@ class TestUsageDataEngine(unittest.TestCase):
             chart_type="pie",
             widget_chart_type="donut",
             metric_mode="new",
+            start_with_windows=True,
         )
         cfg.save(cfg_path)
         loaded = WidgetConfig.load(cfg_path)
@@ -306,6 +314,7 @@ class TestUsageDataEngine(unittest.TestCase):
         self.assertEqual(loaded.chart_type, "pie")
         self.assertEqual(loaded.widget_chart_type, "donut")
         self.assertEqual(loaded.metric_mode, "new")
+        self.assertTrue(loaded.start_with_windows)
 
     def test_legacy_config_defaults_to_desktop_mode(self) -> None:
         cfg_path = self.root / "legacy_cfg.json"
@@ -313,6 +322,65 @@ class TestUsageDataEngine(unittest.TestCase):
         loaded = WidgetConfig.load(cfg_path)
         self.assertEqual(loaded.window_mode, "desktop")
         self.assertFalse(loaded.always_on_top)
+
+    def test_autostart_command_and_registry_roundtrip(self) -> None:
+        cmd = default_autostart_command(Path("main.py"))
+        self.assertIn("main.py", cmd)
+
+        store: dict[tuple[str, str], str] = {}
+
+        class _FakeKey:
+            def __init__(self, path: str, create: bool = False) -> None:
+                self.path = path
+                if not create and not any(k[0] == path for k in store):
+                    raise FileNotFoundError(path)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class _FakeWinreg:
+            HKEY_CURRENT_USER = 1
+            KEY_READ = 2
+            KEY_SET_VALUE = 4
+            REG_SZ = 1
+
+            @staticmethod
+            def OpenKey(_root, path, _res, _access):
+                return _FakeKey(path, create=False)
+
+            @staticmethod
+            def CreateKeyEx(_root, path, _res, _access):
+                return _FakeKey(path, create=True)
+
+            @staticmethod
+            def SetValueEx(key, name, _res, _type, val):
+                store[(key.path, name)] = val
+
+            @staticmethod
+            def QueryValueEx(key, name):
+                if (key.path, name) not in store:
+                    raise FileNotFoundError(name)
+                return store[(key.path, name)], 1
+
+            @staticmethod
+            def DeleteValue(key, name):
+                if (key.path, name) not in store:
+                    raise FileNotFoundError(name)
+                del store[(key.path, name)]
+
+        with mock.patch("gemini_monitor.win32_utils.IS_WINDOWS", True), mock.patch.dict(
+            sys.modules, {"winreg": _FakeWinreg}
+        ):
+            self.assertFalse(is_windows_autostart_enabled())
+            self.assertTrue(set_windows_autostart(True, command=cmd))
+            self.assertTrue(is_windows_autostart_enabled())
+            self.assertTrue(set_windows_autostart(False))
+            self.assertFalse(is_windows_autostart_enabled())
+            # Idempotent disable when key no longer exists
+            self.assertTrue(set_windows_autostart(False))
 
 
 if __name__ == "__main__":

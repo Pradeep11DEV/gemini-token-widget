@@ -88,7 +88,8 @@ pip install -r requirements.txt
 
 - **Drag** anywhere on the widget header to move it (position is saved automatically).
 - **Header Controls**: `🖥 Desktop / ◻ Normal / 📌 Top` (cycle window mode) · `⚙` (Customize) · `◧` (Compact mode) · `⤢` (Detailed Analytics) · `✕` (Hide to System Tray).
-- **System Tray Icon**: Left-click to show/hide the widget; right-click for **Detailed Analytics**, **Customize / Settings**, **Window Mode**, **Refresh Now**, **Reset Widget Position**, or **Quit Monitor**.
+- **System Tray Icon**: Left-click to show/hide the widget; right-click for **Detailed Analytics**, **Customize / Settings**, **Window Mode**, **Start with Windows**, **Refresh Now**, **Reset Widget Position**, or **Quit Monitor**.
+- **Auto-Start on Login**: Toggle **Start automatically when Windows starts** in **⚙ Customize** or **Start with Windows** in the System Tray menu (stored in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
 - **Configuration File**: Saved automatically to `%LOCALAPPDATA%\gemini-token-monitor\widget_config.json` on Windows (or `~/.config/gemini-token-monitor/widget_config.json` on Unix).
 
 ---

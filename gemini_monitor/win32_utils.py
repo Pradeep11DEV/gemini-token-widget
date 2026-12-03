@@ -73,8 +73,82 @@ CMD_REFRESH = 1004
 CMD_MODE_DESKTOP = 1005
 CMD_MODE_NORMAL = 1006
 CMD_MODE_TOPMOST = 1007
-CMD_RESET_POS = 1008
-CMD_EXIT = 1009
+CMD_AUTOSTART = 1008
+CMD_RESET_POS = 1009
+CMD_EXIT = 1010
+
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "GeminiTokenMonitor"
+
+
+def resolve_pythonw_executable(executable: Optional[str] = None) -> str:
+    """Return pythonw.exe path for silent GUI launch when available."""
+    exe = Path(executable or sys.executable)
+    if exe.name.lower() == "python.exe":
+        cand = exe.with_name("pythonw.exe")
+        if cand.is_file():
+            return str(cand)
+    return str(exe)
+
+
+def default_autostart_command(main_script: Optional[Path] = None) -> str:
+    """Build the quoted startup command line for main.py."""
+    script = main_script or (Path(__file__).resolve().parent.parent / "main.py")
+    pyw = resolve_pythonw_executable()
+    return f'"{pyw}" "{script}"'
+
+
+def is_windows_autostart_enabled(
+    reg_path: str = AUTOSTART_REG_PATH,
+    value_name: str = AUTOSTART_VALUE_NAME,
+) -> bool:
+    """Check whether Windows HKCU Run entry is present."""
+    if not IS_WINDOWS:
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, value_name)
+            return bool(str(val).strip())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def set_windows_autostart(
+    enabled: bool,
+    command: Optional[str] = None,
+    reg_path: str = AUTOSTART_REG_PATH,
+    value_name: str = AUTOSTART_VALUE_NAME,
+) -> bool:
+    """Enable or disable launching at Windows login via HKCU Run registry key."""
+    if not IS_WINDOWS:
+        return False
+    import winreg
+
+    try:
+        if enabled:
+            cmd = command or default_autostart_command()
+            with winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, cmd)
+            return True
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                try:
+                    winreg.DeleteValue(key, value_name)
+                except FileNotFoundError:
+                    pass
+        except FileNotFoundError:
+            pass
+        return True
+    except OSError:
+        return False
 
 
 def enable_dpi_awareness() -> None:
@@ -342,6 +416,8 @@ class SystemTrayManager:
         on_reset_pos: Callable[[], None],
         on_exit: Callable[[], None],
         get_window_mode_fn: Callable[[], str],
+        on_toggle_autostart: Optional[Callable[[], None]] = None,
+        is_autostart_fn: Optional[Callable[[], bool]] = None,
         icon_path: Optional[Path] = None,
     ) -> None:
         self.tooltip = tooltip[:120]
@@ -353,6 +429,8 @@ class SystemTrayManager:
         self.on_reset_pos = on_reset_pos
         self.on_exit = on_exit
         self.get_window_mode_fn = get_window_mode_fn
+        self.on_toggle_autostart = on_toggle_autostart
+        self.is_autostart_fn = is_autostart_fn
         self.icon_path = icon_path
         self._hwnd = 0
         self._hicon = 0
@@ -407,6 +485,14 @@ class SystemTrayManager:
                 "Mode: Always on Top",
             )
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            if self.on_toggle_autostart is not None:
+                auto_on = self.is_autostart_fn() if self.is_autostart_fn else False
+                user32.AppendMenuW(
+                    menu,
+                    MF_STRING | (MF_CHECKED if auto_on else MF_UNCHECKED),
+                    CMD_AUTOSTART,
+                    "Start with Windows",
+                )
             user32.AppendMenuW(menu, MF_STRING, CMD_RESET_POS, "Reset Widget Position")
             user32.AppendMenuW(menu, MF_STRING, CMD_EXIT, "Quit Monitor")
 
@@ -436,6 +522,8 @@ class SystemTrayManager:
                 self.on_set_window_mode("normal")
             elif cmd == CMD_MODE_TOPMOST:
                 self.on_set_window_mode("topmost")
+            elif cmd == CMD_AUTOSTART and self.on_toggle_autostart is not None:
+                self.on_toggle_autostart()
             elif cmd == CMD_RESET_POS:
                 self.on_reset_pos()
             elif cmd == CMD_EXIT:

@@ -48,6 +48,7 @@ class WidgetConfig:
     group_subagents: bool = True
     show_untagged: bool = True
     compact_mode: bool = False
+    start_with_windows: bool = False
     refresh_seconds: float = 2.0
     detail_width: int = 1000
     detail_height: int = 680
