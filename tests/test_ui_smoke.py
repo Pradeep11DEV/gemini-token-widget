@@ -1,0 +1,138 @@
+"""Headless-safe UI smoke test for widget, detail views, settings, themes, and charts."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from gemini_monitor.charts import ChartHitRegion, hit_test
+from gemini_monitor.config import WidgetConfig
+from gemini_monitor.sources import UsageDataEngine
+
+
+class TestWidgetUISmoke(unittest.TestCase):
+    def test_chart_hit_testing(self) -> None:
+        rect = ChartHitRegion(kind="rect", x0=10, y0=5, x1=30, y1=50, tooltip="bar1")
+        self.assertEqual(hit_test([rect], 20, 20), "bar1")
+        self.assertEqual(hit_test([rect], 5, 20), "")
+
+        wedge = ChartHitRegion(
+            kind="wedge",
+            cx=100,
+            cy=100,
+            r_inner=20,
+            r_outer=50,
+            start_deg=0,
+            extent_deg=90,
+            tooltip="slice1",
+        )
+        # (130, 70) -> dx=30, dy=30 (45 deg, r=42.4) inside donut ring
+        self.assertEqual(hit_test([wedge], 130, 70), "slice1")
+        # Inside donut hole (105, 95) -> r=7.07 < 20
+        self.assertEqual(hit_test([wedge], 105, 95), "")
+
+    @unittest.skipUnless(
+        sys.platform == "win32" or bool(os.environ.get("DISPLAY")),
+        "GUI smoke test requires Windows or an X11 DISPLAY",
+    )
+    def test_widget_detail_settings_themes_and_charts_render_cleanly(self) -> None:
+        from gemini_monitor.widget_app import GeminiTokenWidgetApp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ag = root / "antigravity"
+            log = ag / "brain" / "conv-ui-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            now = datetime.now(timezone.utc)
+            entries = [
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "content": "<USER_REQUEST>Smoke test UI</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "model": "gemini-4-hydrogen-xhigh",
+                    "input_tokens": 12000,
+                    "cache_read_tokens": 30000,
+                    "output_tokens": 1500,
+                },
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": (now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "model": "gemini-3.8-flash-medium",
+                    "input_tokens": 4000,
+                    "cache_read_tokens": 8000,
+                    "output_tokens": 600,
+                },
+            ]
+            log.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+            engine = UsageDataEngine(gemini_root=root)
+            cfg = WidgetConfig(last_hours=6.0, _config_path=root / "widget_config.json")
+            app = GeminiTokenWidgetApp(engine=engine, config=cfg, enable_tray=True)
+
+            snap = engine.build_snapshot(last_hours=6.0)
+            app._snapshot = snap
+            app._render_snapshot(snap)
+
+            # Cycle window modes (desktop -> normal -> topmost -> desktop)
+            self.assertEqual(app.config.window_mode, "desktop")
+            app.cycle_window_mode()
+            self.assertEqual(app.config.window_mode, "normal")
+            app.cycle_window_mode()
+            self.assertEqual(app.config.window_mode, "topmost")
+            app.cycle_window_mode()
+            self.assertEqual(app.config.window_mode, "desktop")
+
+            # Cycle widget mini chart modes
+            for wc in ("pie", "donut", "sparkline", "bars"):
+                app._set_widget_chart_type(wc)
+                app.root.update()
+
+            # Open detail window and cycle tabs + chart views
+            app.open_details("sessions")
+            app.root.update()
+            self.assertTrue(app.detail_win.is_open())
+
+            for dc in ("bar", "line", "pie", "donut"):
+                app.detail_win._set_chart_type(dc)
+                app.root.update()
+            app.detail_win._set_chart_scope("projects")
+            app.detail_win._set_pie_window("today")
+            app.root.update()
+
+            app.open_details("models", "gemini-4-hydrogen-xhigh")
+            app.root.update()
+            app.open_details("projects")
+            app.root.update()
+
+            # Open Settings and test live theme, font size, and opacity changes
+            app.open_settings()
+            app.root.update()
+            self.assertTrue(app.settings_win.is_open())
+            app.settings_win._set_theme("light")
+            app.settings_win._step_font(2)
+            app.settings_win._on_opacity_slide("82")
+            app.root.update()
+
+            self.assertEqual(app.config.theme, "light")
+            self.assertEqual(app.config.font_size, 11)
+            self.assertAlmostEqual(app.config.opacity, 0.82)
+
+            app.settings_win.close()
+            app.detail_win.close()
+            app.quit()
+
+
+if __name__ == "__main__":
+    unittest.main()

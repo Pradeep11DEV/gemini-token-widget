@@ -1,0 +1,319 @@
+"""Comprehensive unit tests for Gemini Token Usage Monitor."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from gemini_monitor.config import WidgetConfig
+from gemini_monitor.models import format_model_name, format_tokens, parse_timestamp
+from gemini_monitor.sources import UsageDataEngine
+
+
+class TestFormattingAndTimestamps(unittest.TestCase):
+    def test_format_model_name(self) -> None:
+        self.assertEqual(
+            format_model_name("gemini-4-hydrogen-xhigh"),
+            "Gemini 4 Hydrogen (XHigh)",
+        )
+        self.assertEqual(
+            format_model_name("gemini-3.8-flash-medium"),
+            "Gemini 3.8 Flash (Medium)",
+        )
+        self.assertEqual(
+            format_model_name(None),
+            "Gemini (Untagged / Legacy)",
+        )
+
+    def test_format_tokens(self) -> None:
+        self.assertEqual(format_tokens(912), "912")
+        self.assertEqual(format_tokens(1_250), "1.25K")
+        self.assertEqual(format_tokens(45_670), "45.7K")
+        self.assertEqual(format_tokens(2_500_000), "2.50M")
+
+    def test_parse_timestamp_nanoseconds_and_epoch(self) -> None:
+        dt = parse_timestamp("2026-12-03T18:39:43.674529400Z")
+        self.assertIsNotNone(dt)
+        self.assertEqual(dt.year, 2026)
+        self.assertEqual(dt.microsecond, 674529)
+
+        dt_ms = parse_timestamp(1764787183000)
+        self.assertIsNotNone(dt_ms)
+        self.assertEqual(dt_ms.tzinfo, timezone.utc)
+
+
+class TestUsageDataEngine(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ag_dir = self.root / "antigravity"
+        self.ag_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _create_db(self, rows: list[tuple]) -> None:
+        db_path = self.ag_dir / "conversation_summaries.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """
+            CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT "",
+                preview text NOT NULL DEFAULT "",
+                workspace_uris text NOT NULL DEFAULT "",
+                status text NOT NULL DEFAULT "",
+                project_id text NOT NULL DEFAULT "",
+                parent_conversation_id text NOT NULL DEFAULT "",
+                not_fully_idle numeric NOT NULL DEFAULT 0,
+                last_modified_time datetime NOT NULL DEFAULT "",
+                app_data_dir text NOT NULL DEFAULT "antigravity"
+            )
+            """
+        )
+        conn.executemany(
+            """
+            INSERT INTO conversation_summaries
+            (conversation_id, title, preview, workspace_uris, status, project_id, parent_conversation_id, not_fully_idle, last_modified_time, app_data_dir)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    def _write_transcript(self, conv_id: str, entries: list[dict], append: bool = False) -> Path:
+        log_path = (
+            self.ag_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        mode = "a" if append else "w"
+        with log_path.open(mode, encoding="utf-8") as f:
+            for item in entries:
+                f.write(json.dumps(item) + "\n")
+        return log_path
+
+    def test_windowing_subagent_rollup_and_incremental_tailing(self) -> None:
+        # Use fixed local-midnight-aware timestamps
+        now_utc = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc)
+        now_local = now_utc.astimezone()
+        local_midnight_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+        yesterday_utc = local_midnight_utc - timedelta(hours=3)
+        today_older_utc = local_midnight_utc + timedelta(minutes=30)
+        recent_utc = now_utc - timedelta(hours=1)
+
+        def iso(dt: datetime) -> str:
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        self._create_db(
+            [
+                (
+                    "sess-main",
+                    "Build Desktop Widget",
+                    "Build Desktop Widget",
+                    "file:///d%3A/projects/widget_app",
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    "proj-widget",
+                    "",
+                    1,
+                    iso(recent_utc),
+                    "antigravity",
+                ),
+                (
+                    "sess-sub1",
+                    "",
+                    "",
+                    "file:///d%3A/projects/widget_app",
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "proj-widget",
+                    "sess-main",
+                    0,
+                    iso(recent_utc),
+                    "antigravity",
+                ),
+            ]
+        )
+
+        # Main session has 1 turn yesterday + 1 turn earlier today + 1 turn 1h ago
+        main_log = self._write_transcript(
+            "sess-main",
+            [
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": iso(yesterday_utc),
+                    "content": "<USER_REQUEST>Create widget</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": iso(yesterday_utc),
+                    "model": "gemini-3.8-flash-medium",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 200,
+                },
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": iso(today_older_utc),
+                    "model": "gemini-4-hydrogen-xhigh",
+                    "input_tokens": 500,
+                    "cache_read_tokens": 1500,
+                    "output_tokens": 300,
+                },
+                {
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": iso(recent_utc),
+                    "model": "gemini-4-hydrogen-xhigh",
+                    "input_tokens": 400,
+                    "cache_read_tokens": 2000,
+                    "output_tokens": 100,
+                },
+            ],
+        )
+
+        # Subagent adds 1 turn 1h ago using Flash
+        self._write_transcript(
+            "sess-sub1",
+            [
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": iso(recent_utc),
+                    "model": "gemini-3.8-flash-medium",
+                    "input_tokens": 300,
+                    "cache_read_tokens": 100,
+                    "output_tokens": 50,
+                }
+            ],
+        )
+
+        engine = UsageDataEngine(gemini_root=self.root)
+        snap = engine.build_snapshot(last_hours=2.0, metric_mode="all", group_subagents=True, now=now_utc)
+
+        # Total = (1200) + (2300) + (2500) + (450) = 6450
+        self.assertEqual(snap.overall.total.total("all"), 6450)
+        # Today = 2300 + 2500 + 450 = 5250 (yesterday 1200 excluded unless today_older was < local midnight, which it isn't)
+        self.assertEqual(snap.overall.today.total("all"), 5250)
+        # Last 2h = 2500 + 450 = 2950
+        self.assertEqual(snap.overall.last_x.total("all"), 2950)
+
+        # New (In+Out) mode: (1000+200) + (500+300) + (400+100) + (300+50) = 2850
+        self.assertEqual(snap.overall.total.total("new"), 2850)
+
+        # Subagent rolled into sess-main -> 1 session, 1 project
+        self.assertEqual(len(snap.sessions), 1)
+        self.assertEqual(snap.sessions[0].title, "Build Desktop Widget")
+        self.assertEqual(snap.sessions[0].subagent_count, 1)
+        self.assertTrue(snap.sessions[0].is_active)
+        self.assertEqual(snap.sessions[0].project_name, "widget_app")
+
+        # Now append a new line in real time -> incremental tailing should pick up ONLY new delta
+        self._write_transcript(
+            "sess-main",
+            [
+                {
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": iso(now_utc - timedelta(minutes=5)),
+                    "model": "gemini-4-hydrogen-xhigh",
+                    "input_tokens": 100,
+                    "cache_read_tokens": 900,
+                    "output_tokens": 50,
+                }
+            ],
+            append=True,
+        )
+        snap2 = engine.build_snapshot(last_hours=2.0, metric_mode="all", group_subagents=True, now=now_utc)
+        self.assertEqual(snap2.overall.total.total("all"), 6450 + 1050)
+        self.assertEqual(snap2.recent_delta_tokens, 1050)
+        self.assertEqual(snap2.overall.last_x.total("all"), 2950 + 1050)
+        self.assertTrue(main_log.exists())
+
+    def test_gemini_cli_set_patch_deduplication_and_projects_json(self) -> None:
+        now_utc = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+        (self.root / "projects.json").write_text(
+            json.dumps({"projects": {r"D:\youtube\my_cli_proj": "my-cli-proj"}}),
+            encoding="utf-8",
+        )
+        chats_dir = self.root / "tmp" / "my-cli-proj" / "chats"
+        chats_dir.mkdir(parents=True)
+        session_file = chats_dir / "session-2026-12-04T10-00.jsonl"
+
+        # Simulate Gemini CLI $set patch snapshots where line 2 repeats msg 1 + adds msg 2
+        msg1 = {
+            "id": "m1",
+            "type": "gemini",
+            "model": "gemini-2.5-pro",
+            "timestamp": "2026-12-04T11:00:00Z",
+            "tokens": {"input": 1000, "cached": 600, "output": 200, "thought": 50, "tool": 0, "total": 1250},
+        }
+        msg2 = {
+            "id": "m2",
+            "type": "gemini",
+            "model": "gemini-2.5-pro",
+            "timestamp": "2026-12-04T11:30:00Z",
+            "tokens": {"input": 400, "cached": 100, "output": 100, "thought": 0, "tool": 0, "total": 500},
+        }
+        lines = [
+            {"sessionId": "abc-cli", "projectHash": "h1", "kind": "main"},
+            {"$set": {"messages": [{"id": "u1", "type": "user", "text": "Analyze video script"}, msg1]}},
+            {"$set": {"messages": [{"id": "u1", "type": "user", "text": "Analyze video script"}, msg1, msg2]}},
+        ]
+        session_file.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+        engine = UsageDataEngine(gemini_root=self.root)
+        snap = engine.build_snapshot(last_hours=3.0, metric_mode="all", now=now_utc)
+
+        # Must count msg1 ONCE + msg2 ONCE (1250 + 500 = 1750), NOT double-count msg1!
+        self.assertEqual(snap.overall.total.total("all"), 1750)
+        self.assertEqual(snap.overall.total.turns, 2)
+        self.assertEqual(len(snap.projects), 1)
+        self.assertEqual(snap.projects[0].project_name, "my_cli_proj")
+        self.assertEqual(snap.sessions[0].title, "Analyze video script")
+
+    def test_config_roundtrip(self) -> None:
+        cfg_path = self.root / "cfg.json"
+        cfg = WidgetConfig(
+            x=120,
+            y=240,
+            last_hours=12.0,
+            window_mode="normal",
+            theme="midnight",
+            font_size=11,
+            opacity=0.82,
+            chart_type="pie",
+            widget_chart_type="donut",
+            metric_mode="new",
+        )
+        cfg.save(cfg_path)
+        loaded = WidgetConfig.load(cfg_path)
+        self.assertEqual(loaded.x, 120)
+        self.assertEqual(loaded.y, 240)
+        self.assertEqual(loaded.last_hours, 12.0)
+        self.assertEqual(loaded.window_mode, "normal")
+        self.assertFalse(loaded.always_on_top)
+        self.assertEqual(loaded.theme, "midnight")
+        self.assertEqual(loaded.font_size, 11)
+        self.assertAlmostEqual(loaded.opacity, 0.82)
+        self.assertEqual(loaded.chart_type, "pie")
+        self.assertEqual(loaded.widget_chart_type, "donut")
+        self.assertEqual(loaded.metric_mode, "new")
+
+    def test_legacy_config_defaults_to_desktop_mode(self) -> None:
+        cfg_path = self.root / "legacy_cfg.json"
+        cfg_path.write_text(json.dumps({"always_on_top": True, "last_hours": 6.0}), encoding="utf-8")
+        loaded = WidgetConfig.load(cfg_path)
+        self.assertEqual(loaded.window_mode, "desktop")
+        self.assertFalse(loaded.always_on_top)
+
+
+if __name__ == "__main__":
+    unittest.main()
