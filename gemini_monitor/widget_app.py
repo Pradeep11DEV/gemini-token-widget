@@ -29,9 +29,12 @@ from .win32_utils import (
     SystemTrayManager,
     apply_win11_style,
     apply_window_mode,
+    bring_widget_to_front,
     enable_dpi_awareness,
+    get_virtual_screen_bounds,
+    is_own_process_foreground,
     is_windows_autostart_enabled,
-    send_window_to_bottom,
+    place_widget_on_desktop,
     set_windows_autostart,
 )
 
@@ -96,7 +99,7 @@ class GeminiTokenWidgetApp:
         self._build_ui()
         self._position_widget()
         apply_win11_style(self.root, rounded=True, dark_mode=t.is_dark)
-        apply_window_mode(self.root, self.config.window_mode)
+        apply_window_mode(self.root, self.config.window_mode, allow_while_own_focus=False)
 
         self.root.bind("<FocusOut>", self._on_focus_out)
 
@@ -113,6 +116,8 @@ class GeminiTokenWidgetApp:
                 get_window_mode_fn=lambda: self.config.window_mode,
                 on_toggle_autostart=lambda: self.root.after(0, self.toggle_autostart),
                 is_autostart_fn=self.is_autostart_enabled,
+                on_show_widget=lambda: self.root.after(0, self.show_and_peek),
+                on_hide_widget=lambda: self.root.after(0, self.hide_to_tray),
             )
             self._tray.start()
 
@@ -131,10 +136,11 @@ class GeminiTokenWidgetApp:
         w = max(self._widget_width(), self.root.winfo_reqwidth())
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
+        v_left, v_top, v_right, v_bottom = get_virtual_screen_bounds(self.root)
         req_h = max(220, self.root.winfo_reqheight())
         if self.config.x is not None and self.config.y is not None:
-            x = max(0, min(self.config.x, sw - w - 8))
-            y = max(0, min(self.config.y, sh - req_h - 48))
+            x = max(v_left, min(self.config.x, v_right - w - 8))
+            y = max(v_top, min(self.config.y, v_bottom - req_h - 40))
         else:
             x = max(16, sw - w - 24)
             y = max(16, sh - req_h - 68)
@@ -145,8 +151,7 @@ class GeminiTokenWidgetApp:
         self.config.y = None
         self._save_config()
         self._position_widget()
-        self.root.deiconify()
-        apply_window_mode(self.root, self.config.window_mode)
+        self.show_and_peek()
 
     def _build_ui(self) -> None:
         t: ThemePalette = get_theme(self.config.theme)
@@ -610,7 +615,10 @@ class GeminiTokenWidgetApp:
 
     def _on_focus_out(self, _event=None) -> None:
         if self.config.window_mode == "desktop":
-            self.root.after(120, lambda: send_window_to_bottom(self.root))
+            self.root.after(
+                140,
+                lambda: place_widget_on_desktop(self.root, allow_while_own_focus=False),
+            )
 
     def _metric_pill_label(self) -> str:
         return {
@@ -630,9 +638,12 @@ class GeminiTokenWidgetApp:
     def set_window_mode(self, mode: str) -> None:
         self.config.set_window_mode(mode)
         self._save_config()
+        if self.root.state() == "withdrawn":
+            self.root.deiconify()
         t = get_theme(self.config.theme)
         self._mode_btn.configure(text=self._mode_badge_text(), fg=self._mode_badge_color(t))
-        apply_window_mode(self.root, self.config.window_mode)
+        apply_win11_style(self.root, rounded=True, dark_mode=t.is_dark)
+        apply_window_mode(self.root, self.config.window_mode, allow_while_own_focus=False)
         if self.settings_win.is_open():
             self.settings_win._sync_values()
 
@@ -713,8 +724,9 @@ class GeminiTokenWidgetApp:
         self.root.update_idletasks()
         w = max(self._widget_width(), self.root.winfo_reqwidth())
         req_h = max(145, self.root.winfo_reqheight())
-        x = self.root.winfo_x()
-        y = self.root.winfo_y()
+        v_left, v_top, v_right, v_bottom = get_virtual_screen_bounds(self.root)
+        x = max(v_left, min(self.root.winfo_x(), v_right - w - 8))
+        y = max(v_top, min(self.root.winfo_y(), v_bottom - req_h - 32))
         self.root.geometry(f"{w}x{req_h}+{x}+{y}")
 
     def toggle_compact(self) -> None:
@@ -722,12 +734,27 @@ class GeminiTokenWidgetApp:
         self._save_config()
         self._apply_compact_state()
 
-    def toggle_visibility(self) -> None:
+    def show_and_peek(self) -> None:
+        """Ensure widget is deiconified, on-screen, and brought to front for interaction."""
         if self.root.state() == "withdrawn":
             self.root.deiconify()
-            t = get_theme(self.config.theme)
-            apply_win11_style(self.root, rounded=True, dark_mode=t.is_dark)
-            apply_window_mode(self.root, self.config.window_mode)
+        t = get_theme(self.config.theme)
+        self._resize_to_fit()
+        apply_win11_style(self.root, rounded=True, dark_mode=t.is_dark)
+        if self.config.window_mode == "topmost":
+            apply_window_mode(self.root, "topmost")
+        else:
+            apply_window_mode(self.root, "normal")
+            bring_widget_to_front(self.root)
+            if self.config.window_mode == "desktop":
+                # Keep desktop mode active so clicking away tucks back above desktop wallpaper
+                self.root.attributes("-topmost", False)
+
+    def toggle_visibility(self) -> None:
+        if self.root.state() == "withdrawn":
+            self.show_and_peek()
+        elif self.config.window_mode == "desktop" and not is_own_process_foreground():
+            self.show_and_peek()
         else:
             self.root.withdraw()
 
@@ -780,7 +807,7 @@ class GeminiTokenWidgetApp:
             self._outer.destroy()
         self._build_ui()
         apply_win11_style(self.root, rounded=True, dark_mode=t.is_dark)
-        apply_window_mode(self.root, self.config.window_mode)
+        apply_window_mode(self.root, self.config.window_mode, allow_while_own_focus=False)
         if self._snapshot is not None:
             self._render_snapshot(self._snapshot)
         self.root.update_idletasks()
@@ -822,7 +849,7 @@ class GeminiTokenWidgetApp:
                 self.detail_win.update_snapshot(latest)
 
         if self.config.window_mode == "desktop":
-            send_window_to_bottom(self.root)
+            place_widget_on_desktop(self.root, allow_while_own_focus=False)
 
         t = get_theme(self.config.theme)
         self._pulse_phase = (self._pulse_phase + 1) % 2

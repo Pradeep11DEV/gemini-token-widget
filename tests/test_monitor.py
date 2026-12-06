@@ -15,6 +15,9 @@ from gemini_monitor.config import WidgetConfig
 from gemini_monitor.models import format_model_name, format_tokens, parse_timestamp
 from gemini_monitor.sources import UsageDataEngine
 from gemini_monitor.win32_utils import (
+    HWND_TOP,
+    WindowZEntry,
+    compute_desktop_insert_after,
     default_autostart_command,
     is_windows_autostart_enabled,
     set_windows_autostart,
@@ -381,6 +384,66 @@ class TestUsageDataEngine(unittest.TestCase):
             self.assertFalse(is_windows_autostart_enabled())
             # Idempotent disable when key no longer exists
             self.assertTrue(set_windows_autostart(False))
+
+    def test_desktop_z_order_places_above_wallpaper_and_below_apps(self) -> None:
+        def win(
+            hwnd: int,
+            cls: str = "Chrome_WidgetWin_1",
+            vis: bool = True,
+            mini: bool = False,
+            cloaked: bool = False,
+            topmost: bool = False,
+            shell: bool = False,
+            w: int = 1200,
+            h: int = 800,
+        ) -> WindowZEntry:
+            return WindowZEntry(hwnd, cls, vis, mini, cloaked, topmost, shell, w, h)
+
+        widget = 999
+
+        # 1. Widget stuck behind Progman (wallpaper): must move right after lowest normal app (20)
+        entries = [
+            win(10, "Chrome_WidgetWin_1"),
+            win(20, "CabinetWClass"),
+            win(30, "Progman"),
+            win(widget, "TkTopLevel", w=440, h=300),
+        ]
+        self.assertEqual(compute_desktop_insert_after(entries, widget), 20)
+
+        # 2. Widget already below lowest normal app (20) and above Progman (30): no-op (None)
+        entries_ok = [
+            win(10, "Chrome_WidgetWin_1"),
+            win(20, "CabinetWClass"),
+            win(widget, "TkTopLevel", w=440, h=300),
+            win(30, "Progman"),
+        ]
+        self.assertIsNone(compute_desktop_insert_after(entries_ok, widget))
+
+        # 3. Win+D raised WorkerW above normal apps and buried widget underneath: lift to HWND_TOP
+        entries_wind = [
+            win(5, "Shell_TrayWnd", topmost=True, w=1920, h=48),
+            win(31, "WorkerW", shell=True, w=1920, h=1080),
+            win(10, "Chrome_WidgetWin_1"),
+            win(widget, "TkTopLevel", w=440, h=300),
+        ]
+        self.assertEqual(compute_desktop_insert_after(entries_wind, widget), HWND_TOP)
+
+        # 4. All apps minimized + cloaked UWP app, widget already above Progman: stay put (None)
+        entries_min = [
+            win(11, "ApplicationFrameWindow", cloaked=True),
+            win(12, "Chrome_WidgetWin_1", mini=True),
+            win(widget, "TkTopLevel", w=440, h=300),
+            win(30, "Progman"),
+        ]
+        self.assertIsNone(compute_desktop_insert_after(entries_min, widget))
+
+        # 5. All apps minimized, widget buried below Progman: lift to HWND_TOP
+        entries_min_buried = [
+            win(12, "Chrome_WidgetWin_1", mini=True),
+            win(30, "Progman"),
+            win(widget, "TkTopLevel", w=440, h=300),
+        ]
+        self.assertEqual(compute_desktop_insert_after(entries_min_buried, widget), HWND_TOP)
 
 
 if __name__ == "__main__":

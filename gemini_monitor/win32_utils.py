@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import threading
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Set
 
 
 IS_WINDOWS = sys.platform == "win32"
 
 # DWM constants
+DWMWA_CLOAKED = 14
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWA_BORDER_COLOR = 34
@@ -23,6 +25,7 @@ DWMWCP_ROUND = 2
 
 # Win32 window style & Z-order constants
 GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 
@@ -36,6 +39,7 @@ SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
 
 # Tray constants
 WM_USER = 0x0400
@@ -76,6 +80,12 @@ CMD_MODE_TOPMOST = 1007
 CMD_AUTOSTART = 1008
 CMD_RESET_POS = 1009
 CMD_EXIT = 1010
+CMD_HIDE = 1011
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "GeminiTokenMonitor"
@@ -231,38 +241,207 @@ def _set_toolwindow_style(hwnd: int, toolwindow: bool) -> None:
         pass
 
 
-def apply_window_mode(tk_window, mode: str) -> None:
-    """Apply Z-order placement: 'desktop' (bottom), 'normal', or 'topmost'."""
+def _set_win_pos(hwnd: int, insert_after: int, flags: int) -> None:
+    """Call SetWindowPos with 64-bit-safe HWND pointer types."""
+    if not IS_WINDOWS or not hwnd:
+        return
+    user32 = ctypes.windll.user32
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    # Convert signed constants (-1, -2, 0, 1) cleanly to pointer-sized HWND
+    after_ptr = ctypes.c_void_p(insert_after & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1))
+    user32.SetWindowPos(ctypes.c_void_p(hwnd), after_ptr, 0, 0, 0, 0, flags)
+
+
+@dataclass(frozen=True)
+class WindowZEntry:
+    """Snapshot of one top-level window in EnumWindows Z-order."""
+
+    hwnd: int
+    class_name: str
+    is_visible: bool
+    is_minimized: bool
+    is_cloaked: bool
+    is_topmost: bool
+    has_shell_defview: bool
+    width: int
+    height: int
+
+
+_TRAY_AND_SHELL_IGNORE = {
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "Windows.UI.Core.CoreWindow",
+    "Xaml_WindowedPopupClass",
+    "Progman",
+    "WorkerW",
+    "SHELLDLL_DefView",
+}
+
+
+def _is_desktop_background(entry: WindowZEntry) -> bool:
+    if entry.class_name == "Progman":
+        return entry.is_visible and not entry.is_cloaked
+    if entry.class_name == "WorkerW":
+        return (
+            entry.is_visible
+            and not entry.is_cloaked
+            and (entry.has_shell_defview or (entry.width >= 800 and entry.height >= 500))
+        )
+    return False
+
+
+def compute_desktop_insert_after(
+    entries: List[WindowZEntry],
+    widget_hwnd: int,
+    own_hwnds: Optional[Set[int]] = None,
+) -> Optional[int]:
+    """Compute target hWndInsertAfter so widget sits BELOW normal apps and ABOVE desktop wallpaper.
+
+    Returns:
+        int HWND to insert directly after, 0 (HWND_TOP) to lift above desktop when no
+        normal apps are above desktop, or None if widget is already in the correct Z-order slot.
+    """
+    own = own_hwnds or {widget_hwnd}
+    last_normal_before_desktop = 0
+    widget_idx: Optional[int] = None
+    desktop_idx: Optional[int] = None
+    last_normal_idx: Optional[int] = None
+
+    for idx, entry in enumerate(entries):
+        if entry.hwnd == widget_hwnd:
+            widget_idx = idx
+            continue
+        if _is_desktop_background(entry):
+            if desktop_idx is None:
+                desktop_idx = idx
+            continue
+        if desktop_idx is not None:
+            # Everything below the desktop wallpaper is ignored
+            continue
+        if entry.hwnd in own:
+            continue
+        if not entry.is_visible or entry.is_minimized or entry.is_cloaked or entry.is_topmost:
+            continue
+        if entry.class_name in _TRAY_AND_SHELL_IGNORE:
+            continue
+        if entry.width < 50 or entry.height < 50:
+            continue
+        last_normal_before_desktop = entry.hwnd
+        last_normal_idx = idx
+
+    # Case 1: Desktop background is above any normal apps (e.g. Win+D or all apps minimized)
+    if last_normal_before_desktop == 0:
+        if widget_idx is None or (desktop_idx is not None and widget_idx > desktop_idx):
+            return HWND_TOP
+        # Already above desktop with no normal apps above desktop
+        return None
+
+    # Case 2: Normal apps exist above desktop; widget must be AFTER last_normal and BEFORE desktop
+    assert last_normal_idx is not None
+    if widget_idx is not None:
+        above_desktop = desktop_idx is None or widget_idx < desktop_idx
+        below_last_normal = widget_idx > last_normal_idx
+        if above_desktop and below_last_normal:
+            return None
+    return last_normal_before_desktop
+
+
+def _enumerate_windows_z() -> List[WindowZEntry]:
+    if not IS_WINDOWS:
+        return []
+    user32 = ctypes.windll.user32
+    dwm = ctypes.windll.dwmapi
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    entries: List[WindowZEntry] = []
+
+    def cb(hwnd, _lparam):
+        vis = bool(user32.IsWindowVisible(hwnd))
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls_buf, 128)
+        cls = cls_buf.value
+        cloaked = ctypes.c_int(0)
+        try:
+            dwm.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
+        except Exception:
+            pass
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        has_shell = False
+        if cls == "WorkerW" and vis:
+            try:
+                has_shell = bool(user32.FindWindowExW(hwnd, None, "SHELLDLL_DefView", None))
+            except Exception:
+                has_shell = False
+        entries.append(
+            WindowZEntry(
+                hwnd=int(hwnd),
+                class_name=cls,
+                is_visible=vis,
+                is_minimized=bool(user32.IsIconic(hwnd)),
+                is_cloaked=bool(cloaked.value),
+                is_topmost=bool(ex_style & WS_EX_TOPMOST),
+                has_shell_defview=has_shell,
+                width=max(0, rect.right - rect.left),
+                height=max(0, rect.bottom - rect.top),
+            )
+        )
+        return True
+
+    proc = WNDENUMPROC(cb)
+    ok = user32.EnumWindows(proc, 0)
+    return entries if ok else []
+
+
+def _get_own_process_hwnds(entries: List[WindowZEntry]) -> Set[int]:
+    if not IS_WINDOWS:
+        return set()
+    user32 = ctypes.windll.user32
+    my_pid = os.getpid()
+    own: Set[int] = set()
+    pid = wintypes.DWORD()
+    for e in entries:
+        user32.GetWindowThreadProcessId(e.hwnd, ctypes.byref(pid))
+        if pid.value == my_pid:
+            own.add(e.hwnd)
+    return own
+
+
+def apply_window_mode(
+    tk_window, mode: str, allow_while_own_focus: bool = True
+) -> None:
+    """Apply Z-order placement: 'desktop' (above wallpaper, below apps), 'normal', or 'topmost'."""
     if mode == "topmost":
         tk_window.attributes("-topmost", True)
         if IS_WINDOWS:
             hwnd = get_hwnd(tk_window)
             _set_toolwindow_style(hwnd, True)
-            if hwnd:
-                ctypes.windll.user32.SetWindowPos(
-                    hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-                )
+            _set_win_pos(hwnd, HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     elif mode == "normal":
         tk_window.attributes("-topmost", False)
         if IS_WINDOWS:
             hwnd = get_hwnd(tk_window)
             _set_toolwindow_style(hwnd, False)
-            if hwnd:
-                ctypes.windll.user32.SetWindowPos(
-                    hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-                )
+            _set_win_pos(hwnd, HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            _set_win_pos(hwnd, HWND_TOP, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     else:  # "desktop"
         tk_window.attributes("-topmost", False)
         if IS_WINDOWS:
             hwnd = get_hwnd(tk_window)
             _set_toolwindow_style(hwnd, True)
-            if hwnd:
-                ctypes.windll.user32.SetWindowPos(
-                    hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-                )
-                ctypes.windll.user32.SetWindowPos(
-                    hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-                )
+            _set_win_pos(hwnd, HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            place_widget_on_desktop(tk_window, allow_while_own_focus=allow_while_own_focus)
 
 
 def is_desktop_or_own_foreground() -> bool:
@@ -285,20 +464,75 @@ def is_desktop_or_own_foreground() -> bool:
         return False
 
 
-def send_window_to_bottom(tk_window) -> None:
-    """Keep a desktop-pinned widget behind normal application windows."""
+def is_own_process_foreground() -> bool:
+    """Return True only when one of our own app windows holds foreground focus."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return False
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        return pid.value == os.getpid()
+    except Exception:
+        return False
+
+
+def place_widget_on_desktop(tk_window, allow_while_own_focus: bool = True) -> None:
+    """Place a desktop-mode widget directly above desktop wallpaper and below normal app windows."""
     if not IS_WINDOWS:
         return
     try:
-        if is_desktop_or_own_foreground():
+        if not allow_while_own_focus and is_own_process_foreground():
             return
         hwnd = get_hwnd(tk_window)
-        if hwnd:
-            ctypes.windll.user32.SetWindowPos(
-                hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-            )
+        if not hwnd:
+            return
+        entries = _enumerate_windows_z()
+        if not entries:
+            return
+        own = _get_own_process_hwnds(entries)
+        target_after = compute_desktop_insert_after(entries, hwnd, own)
+        if target_after is not None:
+            _set_win_pos(hwnd, target_after, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     except Exception:
         pass
+
+
+def bring_widget_to_front(tk_window) -> None:
+    """Temporarily raise widget above normal apps so user can see and interact with it."""
+    if not IS_WINDOWS:
+        return
+    try:
+        hwnd = get_hwnd(tk_window)
+        if hwnd:
+            _set_win_pos(hwnd, HWND_TOP, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def get_virtual_screen_bounds(tk_window) -> tuple[int, int, int, int]:
+    """Return (left, top, right, bottom) across all active monitors."""
+    if IS_WINDOWS:
+        try:
+            u = ctypes.windll.user32
+            left = u.GetSystemMetrics(SM_XVIRTUALSCREEN)
+            top = u.GetSystemMetrics(SM_YVIRTUALSCREEN)
+            vw = u.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+            vh = u.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+            if vw > 0 and vh > 0:
+                return left, top, left + vw, top + vh
+        except Exception:
+            pass
+    return 0, 0, tk_window.winfo_screenwidth(), tk_window.winfo_screenheight()
+
+
+def send_window_to_bottom(tk_window) -> None:
+    """Backward-compatible wrapper: keep widget strictly above desktop & below normal windows."""
+    place_widget_on_desktop(tk_window, allow_while_own_focus=False)
 
 
 def _write_fallback_ico(path: Path) -> Path:
@@ -418,6 +652,8 @@ class SystemTrayManager:
         get_window_mode_fn: Callable[[], str],
         on_toggle_autostart: Optional[Callable[[], None]] = None,
         is_autostart_fn: Optional[Callable[[], bool]] = None,
+        on_show_widget: Optional[Callable[[], None]] = None,
+        on_hide_widget: Optional[Callable[[], None]] = None,
         icon_path: Optional[Path] = None,
     ) -> None:
         self.tooltip = tooltip[:120]
@@ -431,6 +667,8 @@ class SystemTrayManager:
         self.get_window_mode_fn = get_window_mode_fn
         self.on_toggle_autostart = on_toggle_autostart
         self.is_autostart_fn = is_autostart_fn
+        self.on_show_widget = on_show_widget
+        self.on_hide_widget = on_hide_widget
         self.icon_path = icon_path
         self._hwnd = 0
         self._hicon = 0
@@ -461,7 +699,9 @@ class SystemTrayManager:
             return
         try:
             cur_mode = self.get_window_mode_fn()
-            user32.AppendMenuW(menu, MF_STRING, CMD_SHOW, "Show / Hide Widget")
+            user32.AppendMenuW(menu, MF_STRING, CMD_SHOW, "Show / Bring to Front")
+            if self.on_hide_widget is not None:
+                user32.AppendMenuW(menu, MF_STRING, CMD_HIDE, "Hide to Tray")
             user32.AppendMenuW(menu, MF_STRING, CMD_DETAIL, "Open Detailed Analytics")
             user32.AppendMenuW(menu, MF_STRING, CMD_SETTINGS, "Customize / Settings…")
             user32.AppendMenuW(menu, MF_STRING, CMD_REFRESH, "Refresh Now")
@@ -509,7 +749,12 @@ class SystemTrayManager:
                 None,
             )
             if cmd == CMD_SHOW:
-                self.on_toggle_widget()
+                if self.on_show_widget is not None:
+                    self.on_show_widget()
+                else:
+                    self.on_toggle_widget()
+            elif cmd == CMD_HIDE and self.on_hide_widget is not None:
+                self.on_hide_widget()
             elif cmd == CMD_DETAIL:
                 self.on_open_detail()
             elif cmd == CMD_SETTINGS:
