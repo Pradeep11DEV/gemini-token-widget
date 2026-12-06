@@ -26,6 +26,7 @@ DWMWCP_ROUND = 2
 
 # Win32 window style & Z-order constants
 GWL_EXSTYLE = -20
+GWLP_HWNDPARENT = -8
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
@@ -271,6 +272,63 @@ def _set_win_pos(hwnd: int, insert_after: int, flags: int) -> None:
     user32.SetWindowPos(ctypes.c_void_p(hwnd), after_ptr, 0, 0, 0, 0, flags)
 
 
+def _get_window_long_ptr(hwnd: int, index: int) -> int:
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    user32 = ctypes.windll.user32
+    fn = user32.GetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else user32.GetWindowLongW
+    fn.argtypes = [wintypes.HWND, ctypes.c_int]
+    fn.restype = ctypes.c_void_p
+    val = fn(ctypes.c_void_p(hwnd), index)
+    return int(val or 0)
+
+
+def _set_window_long_ptr(hwnd: int, index: int, value: int) -> None:
+    if not IS_WINDOWS or not hwnd:
+        return
+    user32 = ctypes.windll.user32
+    fn = user32.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else user32.SetWindowLongW
+    fn.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+    fn.restype = ctypes.c_void_p
+    fn(ctypes.c_void_p(hwnd), index, ctypes.c_void_p(value))
+
+
+def find_desktop_owner_hwnd() -> int:
+    """Find the Windows shell host window (Progman or WorkerW holding SHELLDLL_DefView)."""
+    if not IS_WINDOWS:
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        progman = user32.FindWindowW("Progman", None)
+        if progman and user32.FindWindowExW(progman, None, "SHELLDLL_DefView", None):
+            return int(progman)
+        worker = 0
+        while True:
+            worker = user32.FindWindowExW(None, worker, "WorkerW", None)
+            if not worker:
+                break
+            if user32.FindWindowExW(worker, None, "SHELLDLL_DefView", None):
+                return int(worker)
+        return int(progman or 0)
+    except Exception:
+        return 0
+
+
+def sync_desktop_owner(hwnd: int, attach: bool) -> None:
+    """Attach or detach desktop owner (GWLP_HWNDPARENT) so Show Desktop keeps widget visible."""
+    if not IS_WINDOWS or not hwnd:
+        return
+    try:
+        target_owner = find_desktop_owner_hwnd() if attach else 0
+        if attach and not target_owner:
+            return
+        cur_owner = _get_window_long_ptr(hwnd, GWLP_HWNDPARENT)
+        if cur_owner != target_owner:
+            _set_window_long_ptr(hwnd, GWLP_HWNDPARENT, target_owner)
+    except Exception:
+        pass
+
+
 @dataclass(frozen=True)
 class WindowZEntry:
     """Snapshot of one top-level window in EnumWindows Z-order."""
@@ -461,10 +519,14 @@ def apply_window_mode(
         hwnd = 0
 
     if mode == "topmost":
+        if IS_WINDOWS and hwnd:
+            sync_desktop_owner(hwnd, False)
         tk_window.attributes("-topmost", True)
         if IS_WINDOWS and hwnd:
             _set_win_pos(hwnd, HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     elif mode == "normal":
+        if IS_WINDOWS and hwnd:
+            sync_desktop_owner(hwnd, False)
         tk_window.attributes("-topmost", False)
         if IS_WINDOWS and hwnd:
             _set_win_pos(hwnd, HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
@@ -472,6 +534,7 @@ def apply_window_mode(
     else:  # "desktop"
         tk_window.attributes("-topmost", False)
         if IS_WINDOWS and hwnd:
+            sync_desktop_owner(hwnd, True)
             _set_win_pos(hwnd, HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
             place_widget_on_desktop(tk_window, allow_while_own_focus=allow_while_own_focus)
 
@@ -534,6 +597,7 @@ def place_widget_on_desktop(tk_window, allow_while_own_focus: bool = True) -> No
         hwnd = get_hwnd(tk_window)
         if not hwnd:
             return
+        sync_desktop_owner(hwnd, True)
         entries = _enumerate_windows_z()
         if not entries:
             return
@@ -552,6 +616,7 @@ def bring_widget_to_front(tk_window) -> None:
     try:
         hwnd = get_hwnd(tk_window)
         if hwnd:
+            sync_desktop_owner(hwnd, False)
             _set_toolwindow_style(hwnd, True)
             if ctypes.windll.user32.IsIconic(hwnd):
                 ctypes.windll.user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)

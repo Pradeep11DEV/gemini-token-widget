@@ -19,8 +19,10 @@ from gemini_monitor.win32_utils import (
     WindowZEntry,
     compute_desktop_insert_after,
     default_autostart_command,
+    find_desktop_owner_hwnd,
     is_windows_autostart_enabled,
     set_windows_autostart,
+    sync_desktop_owner,
 )
 
 
@@ -472,6 +474,60 @@ class TestUsageDataEngine(unittest.TestCase):
             compute_desktop_insert_after(entries_buried, widget, own_hwnds={widget, detail_win}),
             HWND_TOP,
         )
+
+    def test_find_and_sync_desktop_owner_progman_and_workerw(self) -> None:
+        # Case 1: Windows 11 24H2 where Progman directly hosts SHELLDLL_DefView
+        fake_user32 = mock.MagicMock()
+        fake_user32.FindWindowW.return_value = 1001
+        fake_user32.FindWindowExW.side_effect = lambda parent, _after, cls, _t: (
+            5001 if (parent == 1001 and cls == "SHELLDLL_DefView") else 0
+        )
+        with mock.patch("gemini_monitor.win32_utils.IS_WINDOWS", True), mock.patch(
+            "gemini_monitor.win32_utils.ctypes.windll",
+            create=True,
+        ) as fake_windll:
+            fake_windll.user32 = fake_user32
+            self.assertEqual(find_desktop_owner_hwnd(), 1001)
+
+        # Case 2: Windows 10 / Win11 23H2 where a WorkerW window hosts SHELLDLL_DefView
+        fake_user32_w = mock.MagicMock()
+        fake_user32_w.FindWindowW.return_value = 1001
+
+        def find_ex(parent, after, cls, _t):
+            if parent is None and cls == "WorkerW":
+                return {0: 2001, 2001: 2002}.get(after or 0, 0)
+            if parent == 2002 and cls == "SHELLDLL_DefView":
+                return 5002
+            return 0
+
+        fake_user32_w.FindWindowExW.side_effect = find_ex
+        with mock.patch("gemini_monitor.win32_utils.IS_WINDOWS", True), mock.patch(
+            "gemini_monitor.win32_utils.ctypes.windll",
+            create=True,
+        ) as fake_windll:
+            fake_windll.user32 = fake_user32_w
+            self.assertEqual(find_desktop_owner_hwnd(), 2002)
+
+        # Case 3: sync_desktop_owner attaches once and detaches cleanly
+        owner_state = {"val": 0}
+        with mock.patch("gemini_monitor.win32_utils.IS_WINDOWS", True), mock.patch(
+            "gemini_monitor.win32_utils.find_desktop_owner_hwnd", return_value=2002
+        ), mock.patch(
+            "gemini_monitor.win32_utils._get_window_long_ptr",
+            side_effect=lambda _h, _i: owner_state["val"],
+        ), mock.patch(
+            "gemini_monitor.win32_utils._set_window_long_ptr",
+            side_effect=lambda _h, _i, v: owner_state.__setitem__("val", v),
+        ) as set_ptr:
+            sync_desktop_owner(999, True)
+            self.assertEqual(owner_state["val"], 2002)
+            # Second call when already attached is a no-op
+            sync_desktop_owner(999, True)
+            self.assertEqual(set_ptr.call_count, 1)
+            # Detach clears owner back to 0
+            sync_desktop_owner(999, False)
+            self.assertEqual(owner_state["val"], 0)
+            self.assertEqual(set_ptr.call_count, 2)
 
 
 if __name__ == "__main__":
