@@ -16,11 +16,17 @@ from gemini_monitor.models import format_model_name, format_tokens, parse_timest
 from gemini_monitor.sources import UsageDataEngine
 from gemini_monitor.win32_utils import (
     HWND_TOP,
+    SWP_NOACTIVATE,
+    SWP_NOCOPYBITS,
+    SWP_NOMOVE,
+    SWP_NOOWNERZORDER,
+    SWP_NOSIZE,
     WindowZEntry,
     compute_desktop_insert_after,
     default_autostart_command,
     find_desktop_owner_hwnd,
     is_windows_autostart_enabled,
+    place_widget_on_desktop,
     set_windows_autostart,
     sync_desktop_owner,
 )
@@ -528,6 +534,49 @@ class TestUsageDataEngine(unittest.TestCase):
             sync_desktop_owner(999, False)
             self.assertEqual(owner_state["val"], 0)
             self.assertEqual(set_ptr.call_count, 2)
+
+    def test_desktop_z_order_ignores_transparent_and_win11_shell_overlays(self) -> None:
+        widget = 999
+        entries = [
+            WindowZEntry(1, "SearchHost", True, False, False, False, False, 800, 600),
+            WindowZEntry(2, "StartMenuExperienceHost", True, False, False, False, False, 700, 700),
+            WindowZEntry(3, "TaskListThumbnailWnd", True, False, False, False, False, 240, 160),
+            WindowZEntry(4, "ClickThroughOverlay", True, False, False, False, False, 1920, 1080, is_transparent=True),
+            WindowZEntry(5, "InvisibleOverlay", True, False, False, False, False, 1920, 1080, is_zero_alpha=True),
+            WindowZEntry(widget, "TkTopLevel", True, False, False, False, False, 440, 300, is_toolwindow=True),
+            WindowZEntry(30, "Progman", True, False, False, False, True, 1920, 1080),
+        ]
+        # None of those Win11 overlays should force the widget behind them
+        self.assertIsNone(compute_desktop_insert_after(entries, widget))
+
+    def test_place_widget_on_desktop_uses_noownerzorder_and_nocopybits(self) -> None:
+        widget = 999
+        fake_entries = [
+            WindowZEntry(10, "Chrome_WidgetWin_1", True, False, False, False, False, 1200, 800),
+            WindowZEntry(widget, "TkTopLevel", True, False, False, False, False, 440, 300, is_toolwindow=True),
+            WindowZEntry(30, "Progman", True, False, False, False, True, 1920, 1080),
+        ]
+        # Wait: widget at 999 is between Chrome (10) and Progman (30) -> returns None.
+        # Put widget BELOW Progman first so _set_win_pos must execute with 10 as target.
+        buried_entries = [fake_entries[0], fake_entries[2], fake_entries[1]]
+        with mock.patch("gemini_monitor.win32_utils.IS_WINDOWS", True), mock.patch(
+            "gemini_monitor.win32_utils.is_own_process_foreground", return_value=False
+        ), mock.patch("gemini_monitor.win32_utils.get_hwnd", return_value=widget), mock.patch(
+            "gemini_monitor.win32_utils.sync_desktop_owner"
+        ) as sync_owner, mock.patch(
+            "gemini_monitor.win32_utils._enumerate_windows_z", return_value=buried_entries
+        ), mock.patch(
+            "gemini_monitor.win32_utils._get_own_process_hwnds", return_value={widget}
+        ), mock.patch(
+            "gemini_monitor.win32_utils._set_win_pos"
+        ) as set_pos:
+            place_widget_on_desktop(object(), allow_while_own_focus=False)
+            sync_owner.assert_called_once_with(widget, True)
+            set_pos.assert_called_once_with(
+                widget,
+                10,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
+            )
 
 
 if __name__ == "__main__":

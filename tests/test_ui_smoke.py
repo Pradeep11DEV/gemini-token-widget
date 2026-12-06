@@ -142,11 +142,18 @@ class TestWidgetUISmoke(unittest.TestCase):
             app.settings_win.close()
             app.detail_win.close()
 
-            # Verify tray show/hide, no-taskbar toolwindow style, and close-to-tray protection
+            # Verify tray show/hide, no-taskbar toolwindow style, DesktopWindowGuard, and close-to-tray
             if sys.platform == "win32":
                 import ctypes
                 from gemini_monitor.win32_utils import (
                     GWL_EXSTYLE,
+                    HWND_BOTTOM,
+                    SC_MINIMIZE,
+                    SWP_HIDEWINDOW,
+                    SWP_NOACTIVATE,
+                    SWP_NOMOVE,
+                    SWP_NOSIZE,
+                    WM_SYSCOMMAND,
                     WS_EX_APPWINDOW,
                     WS_EX_TOOLWINDOW,
                     get_hwnd,
@@ -160,8 +167,47 @@ class TestWidgetUISmoke(unittest.TestCase):
                     self.assertTrue(ex & WS_EX_TOOLWINDOW, f"Missing WS_EX_TOOLWINDOW in {mode}")
                     self.assertFalse(ex & WS_EX_APPWINDOW, f"Unexpected taskbar flag WS_EX_APPWINDOW in {mode}")
 
+                # Switch back to desktop mode and verify Show Desktop minimize/hide/offscreen guards
+                app.set_window_mode("desktop")
+                app.root.update()
+                hwnd = get_hwnd(app.root)
+                orig_x = app.root.winfo_x()
+                u = ctypes.windll.user32
+
+                # 1. External WM_SYSCOMMAND(SC_MINIMIZE) & SW_HIDE & offscreen move must be blocked
+                u.SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0)
+                u.ShowWindow(hwnd, 0)  # SW_HIDE
+                u.SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    -32000,
+                    -32000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                )
+                app.root.update()
+                self.assertTrue(bool(u.IsWindowVisible(hwnd)))
+                self.assertFalse(bool(u.IsIconic(hwnd)))
+                self.assertEqual(app.root.winfo_x(), orig_x)
+
+                # 2. Direct SW_MINIMIZE must recover immediately without staying iconic or moving offscreen
+                u.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+                app.root.after(40, app.root.quit)
+                app.root.mainloop()
+                app.root.update()
+                self.assertTrue(bool(u.IsWindowVisible(hwnd)))
+                self.assertFalse(bool(u.IsIconic(hwnd)))
+                self.assertEqual(app.root.winfo_x(), orig_x)
+
+                # 3. Normal user drag / geometry update must NOT be blocked by guard
+                app.root.geometry(f"+{orig_x + 5}+{app.root.winfo_y()}")
+                app.root.update()
+                self.assertEqual(app.root.winfo_x(), orig_x + 5)
+
                 app.show_and_peek()
                 app.root.update()
+                self.assertGreater(app._peek_until, 0.0)
                 ex = ctypes.windll.user32.GetWindowLongW(get_hwnd(app.root), GWL_EXSTYLE)
                 self.assertTrue(ex & WS_EX_TOOLWINDOW)
                 self.assertFalse(ex & WS_EX_APPWINDOW)
@@ -170,7 +216,15 @@ class TestWidgetUISmoke(unittest.TestCase):
             app.hide_to_tray()
             self.assertEqual(app.root.state(), "withdrawn")
             self.assertTrue(app._user_hidden)
+            self.assertEqual(app._peek_until, 0.0)
             self.assertFalse(app._stop_event.is_set())
+
+            # Opening Settings or Detail while widget is hidden in tray must work cleanly
+            app.open_details("sessions")
+            app.root.update()
+            self.assertTrue(app.detail_win.is_open())
+            app.detail_win.close()
+            self.assertEqual(app.root.state(), "withdrawn")
 
             # Clicking tray toggle while withdrawn must restore visibly
             app.toggle_visibility()
