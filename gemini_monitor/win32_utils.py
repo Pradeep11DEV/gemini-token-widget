@@ -17,6 +17,7 @@ from typing import Callable, List, Optional, Set
 IS_WINDOWS = sys.platform == "win32"
 
 # DWM constants
+DWMWA_EXCLUDED_FROM_PEEK = 12
 DWMWA_CLOAKED = 14
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -28,6 +29,9 @@ GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
+WS_EX_NOACTIVATE = 0x08000000
+
+SW_SHOWNOACTIVATE = 4
 
 HWND_TOP = 0
 HWND_BOTTOM = 1
@@ -189,8 +193,9 @@ def apply_win11_style(
     rounded: bool = True,
     dark_mode: bool = True,
     border_rgb: Optional[int] = None,
+    exclude_from_peek: bool = False,
 ) -> None:
-    """Apply Windows 11 rounded corners, dark/light caption, and optional accent border."""
+    """Apply Windows 11 rounded corners, dark/light caption, peek exclusion, and border."""
     if not IS_WINDOWS:
         return
     hwnd = get_hwnd(tk_window)
@@ -211,6 +216,11 @@ def apply_win11_style(
             color = ctypes.c_int(border_rgb)
             dwmapi.DwmSetWindowAttribute(
                 hwnd, DWMWA_BORDER_COLOR, ctypes.byref(color), ctypes.sizeof(color)
+            )
+        if exclude_from_peek:
+            peek_val = ctypes.c_int(1)
+            dwmapi.DwmSetWindowAttribute(
+                hwnd, DWMWA_EXCLUDED_FROM_PEEK, ctypes.byref(peek_val), ctypes.sizeof(peek_val)
             )
     except Exception:
         pass
@@ -274,6 +284,8 @@ class WindowZEntry:
     has_shell_defview: bool
     width: int
     height: int
+    is_toolwindow: bool = False
+    is_noactivate: bool = False
 
 
 _TRAY_AND_SHELL_IGNORE = {
@@ -283,6 +295,13 @@ _TRAY_AND_SHELL_IGNORE = {
     "TopLevelWindowForOverflowXamlIsland",
     "Windows.UI.Core.CoreWindow",
     "Xaml_WindowedPopupClass",
+    "XamlExplorerHostIslandWindow",
+    "Shell_InputSwitchTopLevelWindow",
+    "ForegroundStaging",
+    "ApplicationManager_DesktopShellWindow",
+    "DummyDWMListenerWindow",
+    "EdgeUiInputTopWndClass",
+    "EdgeUiInputWndClass",
     "Progman",
     "WorkerW",
     "SHELLDLL_DefView",
@@ -331,7 +350,14 @@ def compute_desktop_insert_after(
             continue
         if entry.hwnd in own:
             continue
-        if not entry.is_visible or entry.is_minimized or entry.is_cloaked or entry.is_topmost:
+        if (
+            not entry.is_visible
+            or entry.is_minimized
+            or entry.is_cloaked
+            or entry.is_topmost
+            or entry.is_toolwindow
+            or entry.is_noactivate
+        ):
             continue
         if entry.class_name in _TRAY_AND_SHELL_IGNORE:
             continue
@@ -395,6 +421,8 @@ def _enumerate_windows_z() -> List[WindowZEntry]:
                 has_shell_defview=has_shell,
                 width=max(0, rect.right - rect.left),
                 height=max(0, rect.bottom - rect.top),
+                is_toolwindow=bool(ex_style & WS_EX_TOOLWINDOW),
+                is_noactivate=bool(ex_style & WS_EX_NOACTIVATE),
             )
         )
         return True
@@ -421,27 +449,43 @@ def _get_own_process_hwnds(entries: List[WindowZEntry]) -> Set[int]:
 def apply_window_mode(
     tk_window, mode: str, allow_while_own_focus: bool = True
 ) -> None:
-    """Apply Z-order placement: 'desktop' (above wallpaper, below apps), 'normal', or 'topmost'."""
+    """Apply Z-order placement: 'desktop' (above wallpaper, below apps), 'normal', or 'topmost'.
+
+    Always keeps WS_EX_TOOLWINDOW enabled on the desktop widget so it stays in the
+    System Tray without spawning a separate Windows Taskbar icon.
+    """
+    if IS_WINDOWS:
+        hwnd = get_hwnd(tk_window)
+        _set_toolwindow_style(hwnd, True)
+    else:
+        hwnd = 0
+
     if mode == "topmost":
         tk_window.attributes("-topmost", True)
-        if IS_WINDOWS:
-            hwnd = get_hwnd(tk_window)
-            _set_toolwindow_style(hwnd, True)
+        if IS_WINDOWS and hwnd:
             _set_win_pos(hwnd, HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     elif mode == "normal":
         tk_window.attributes("-topmost", False)
-        if IS_WINDOWS:
-            hwnd = get_hwnd(tk_window)
-            _set_toolwindow_style(hwnd, False)
+        if IS_WINDOWS and hwnd:
             _set_win_pos(hwnd, HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
             _set_win_pos(hwnd, HWND_TOP, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     else:  # "desktop"
         tk_window.attributes("-topmost", False)
-        if IS_WINDOWS:
-            hwnd = get_hwnd(tk_window)
-            _set_toolwindow_style(hwnd, True)
+        if IS_WINDOWS and hwnd:
             _set_win_pos(hwnd, HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
             place_widget_on_desktop(tk_window, allow_while_own_focus=allow_while_own_focus)
+
+
+def ensure_window_not_minimized(tk_window) -> None:
+    """Restore widget without stealing focus if Windows minimized it during Show Desktop."""
+    if not IS_WINDOWS:
+        return
+    try:
+        hwnd = get_hwnd(tk_window)
+        if hwnd and ctypes.windll.user32.IsIconic(hwnd):
+            ctypes.windll.user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+    except Exception:
+        pass
 
 
 def is_desktop_or_own_foreground() -> bool:
@@ -502,12 +546,15 @@ def place_widget_on_desktop(tk_window, allow_while_own_focus: bool = True) -> No
 
 
 def bring_widget_to_front(tk_window) -> None:
-    """Temporarily raise widget above normal apps so user can see and interact with it."""
+    """Temporarily raise widget above normal apps without adding a taskbar button."""
     if not IS_WINDOWS:
         return
     try:
         hwnd = get_hwnd(tk_window)
         if hwnd:
+            _set_toolwindow_style(hwnd, True)
+            if ctypes.windll.user32.IsIconic(hwnd):
+                ctypes.windll.user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
             _set_win_pos(hwnd, HWND_TOP, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
             ctypes.windll.user32.SetForegroundWindow(hwnd)
     except Exception:

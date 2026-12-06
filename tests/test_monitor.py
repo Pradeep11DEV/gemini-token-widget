@@ -445,6 +445,34 @@ class TestUsageDataEngine(unittest.TestCase):
         ]
         self.assertEqual(compute_desktop_insert_after(entries_min_buried, widget), HWND_TOP)
 
+    def test_desktop_z_order_ignores_toolwindows_and_stays_stable_across_ticks(self) -> None:
+        widget = 999
+        detail_win = 888
+        # During Show Desktop on Win11, shell islands / toolwindows / noactivate overlays sit above WorkerW.
+        # None of them should trigger repositioning or flicker once widget is above WorkerW.
+        entries_show_desktop = [
+            WindowZEntry(1, "Shell_TrayWnd", True, False, False, True, False, 1920, 48, True, False),
+            WindowZEntry(2, "XamlExplorerHostIslandWindow", True, False, False, False, False, 400, 400, True, False),
+            WindowZEntry(3, "CustomOverlay", True, False, False, False, False, 1920, 1080, True, True),
+            WindowZEntry(detail_win, "TkTopLevel", True, False, False, False, False, 980, 660, False, False),
+            WindowZEntry(widget, "TkTopLevel", True, False, False, False, False, 440, 300, True, False),
+            WindowZEntry(31, "WorkerW", True, False, False, False, True, 1920, 1080, False, False),
+            WindowZEntry(20, "Chrome_WidgetWin_1", True, False, False, False, False, 1920, 1040, False, False),
+        ]
+        # Widget (999) is already above WorkerW (31), and Detail (888) is in own_hwnds -> returns None (no flicker)
+        self.assertIsNone(
+            compute_desktop_insert_after(entries_show_desktop, widget, own_hwnds={widget, detail_win})
+        )
+
+        # If widget drops below WorkerW (31), must lift back once to HWND_TOP
+        entries_buried = [e for e in entries_show_desktop if e.hwnd != widget] + [
+            WindowZEntry(widget, "TkTopLevel", True, False, False, False, False, 440, 300, True, False),
+        ]
+        self.assertEqual(
+            compute_desktop_insert_after(entries_buried, widget, own_hwnds={widget, detail_win}),
+            HWND_TOP,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -141,6 +141,43 @@ class TestWidgetUISmoke(unittest.TestCase):
 
             app.settings_win.close()
             app.detail_win.close()
+
+            # Verify tray show/hide, no-taskbar toolwindow style, and close-to-tray protection
+            if sys.platform == "win32":
+                import ctypes
+                from gemini_monitor.win32_utils import (
+                    GWL_EXSTYLE,
+                    WS_EX_APPWINDOW,
+                    WS_EX_TOOLWINDOW,
+                    get_hwnd,
+                )
+
+                for mode in ("desktop", "normal", "topmost"):
+                    app.set_window_mode(mode)
+                    app.root.update()
+                    hwnd = get_hwnd(app.root)
+                    ex = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                    self.assertTrue(ex & WS_EX_TOOLWINDOW, f"Missing WS_EX_TOOLWINDOW in {mode}")
+                    self.assertFalse(ex & WS_EX_APPWINDOW, f"Unexpected taskbar flag WS_EX_APPWINDOW in {mode}")
+
+                app.show_and_peek()
+                app.root.update()
+                ex = ctypes.windll.user32.GetWindowLongW(get_hwnd(app.root), GWL_EXSTYLE)
+                self.assertTrue(ex & WS_EX_TOOLWINDOW)
+                self.assertFalse(ex & WS_EX_APPWINDOW)
+
+            # Closing root via WM_DELETE_WINDOW handler must hide to tray, not quit
+            app.hide_to_tray()
+            self.assertEqual(app.root.state(), "withdrawn")
+            self.assertTrue(app._user_hidden)
+            self.assertFalse(app._stop_event.is_set())
+
+            # Clicking tray toggle while withdrawn must restore visibly
+            app.toggle_visibility()
+            app.root.update()
+            self.assertNotEqual(app.root.state(), "withdrawn")
+            self.assertFalse(app._user_hidden)
+
             app.quit()
 
 
