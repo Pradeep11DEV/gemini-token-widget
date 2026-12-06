@@ -15,9 +15,20 @@ from gemini_monitor.config import WidgetConfig
 from gemini_monitor.models import format_model_name, format_tokens, parse_timestamp
 from gemini_monitor.sources import UsageDataEngine
 from gemini_monitor.win32_utils import (
+    HWND_TOP,
+    SWP_NOACTIVATE,
+    SWP_NOCOPYBITS,
+    SWP_NOMOVE,
+    SWP_NOOWNERZORDER,
+    SWP_NOSIZE,
+    WindowZEntry,
+    compute_desktop_insert_after,
     default_autostart_command,
+    find_desktop_owner_hwnd,
     is_windows_autostart_enabled,
+    place_widget_on_desktop,
     set_windows_autostart,
+    sync_desktop_owner,
 )
 
 
@@ -381,6 +392,191 @@ class TestUsageDataEngine(unittest.TestCase):
             self.assertFalse(is_windows_autostart_enabled())
             # Idempotent disable when key no longer exists
             self.assertTrue(set_windows_autostart(False))
+
+    def test_desktop_z_order_places_above_wallpaper_and_below_apps(self) -> None:
+        def win(
+            hwnd: int,
+            cls: str = "Chrome_WidgetWin_1",
+            vis: bool = True,
+            mini: bool = False,
+            cloaked: bool = False,
+            topmost: bool = False,
+            shell: bool = False,
+            w: int = 1200,
+            h: int = 800,
+        ) -> WindowZEntry:
+            return WindowZEntry(hwnd, cls, vis, mini, cloaked, topmost, shell, w, h)
+
+        widget = 999
+
+        # 1. Widget stuck behind Progman (wallpaper): must move right after lowest normal app (20)
+        entries = [
+            win(10, "Chrome_WidgetWin_1"),
+            win(20, "CabinetWClass"),
+            win(30, "Progman"),
+            win(widget, "TkTopLevel", w=440, h=300),
+        ]
+        self.assertEqual(compute_desktop_insert_after(entries, widget), 20)
+
+        # 2. Widget already below lowest normal app (20) and above Progman (30): no-op (None)
+        entries_ok = [
+            win(10, "Chrome_WidgetWin_1"),
+            win(20, "CabinetWClass"),
+            win(widget, "TkTopLevel", w=440, h=300),
+            win(30, "Progman"),
+        ]
+        self.assertIsNone(compute_desktop_insert_after(entries_ok, widget))
+
+        # 3. Win+D raised WorkerW above normal apps and buried widget underneath: lift to HWND_TOP
+        entries_wind = [
+            win(5, "Shell_TrayWnd", topmost=True, w=1920, h=48),
+            win(31, "WorkerW", shell=True, w=1920, h=1080),
+            win(10, "Chrome_WidgetWin_1"),
+            win(widget, "TkTopLevel", w=440, h=300),
+        ]
+        self.assertEqual(compute_desktop_insert_after(entries_wind, widget), HWND_TOP)
+
+        # 4. All apps minimized + cloaked UWP app, widget already above Progman: stay put (None)
+        entries_min = [
+            win(11, "ApplicationFrameWindow", cloaked=True),
+            win(12, "Chrome_WidgetWin_1", mini=True),
+            win(widget, "TkTopLevel", w=440, h=300),
+            win(30, "Progman"),
+        ]
+        self.assertIsNone(compute_desktop_insert_after(entries_min, widget))
+
+        # 5. All apps minimized, widget buried below Progman: lift to HWND_TOP
+        entries_min_buried = [
+            win(12, "Chrome_WidgetWin_1", mini=True),
+            win(30, "Progman"),
+            win(widget, "TkTopLevel", w=440, h=300),
+        ]
+        self.assertEqual(compute_desktop_insert_after(entries_min_buried, widget), HWND_TOP)
+
+    def test_desktop_z_order_ignores_toolwindows_and_stays_stable_across_ticks(self) -> None:
+        widget = 999
+        detail_win = 888
+        # During Show Desktop on Win11, shell islands / toolwindows / noactivate overlays sit above WorkerW.
+        # None of them should trigger repositioning or flicker once widget is above WorkerW.
+        entries_show_desktop = [
+            WindowZEntry(1, "Shell_TrayWnd", True, False, False, True, False, 1920, 48, True, False),
+            WindowZEntry(2, "XamlExplorerHostIslandWindow", True, False, False, False, False, 400, 400, True, False),
+            WindowZEntry(3, "CustomOverlay", True, False, False, False, False, 1920, 1080, True, True),
+            WindowZEntry(detail_win, "TkTopLevel", True, False, False, False, False, 980, 660, False, False),
+            WindowZEntry(widget, "TkTopLevel", True, False, False, False, False, 440, 300, True, False),
+            WindowZEntry(31, "WorkerW", True, False, False, False, True, 1920, 1080, False, False),
+            WindowZEntry(20, "Chrome_WidgetWin_1", True, False, False, False, False, 1920, 1040, False, False),
+        ]
+        # Widget (999) is already above WorkerW (31), and Detail (888) is in own_hwnds -> returns None (no flicker)
+        self.assertIsNone(
+            compute_desktop_insert_after(entries_show_desktop, widget, own_hwnds={widget, detail_win})
+        )
+
+        # If widget drops below WorkerW (31), must lift back once to HWND_TOP
+        entries_buried = [e for e in entries_show_desktop if e.hwnd != widget] + [
+            WindowZEntry(widget, "TkTopLevel", True, False, False, False, False, 440, 300, True, False),
+        ]
+        self.assertEqual(
+            compute_desktop_insert_after(entries_buried, widget, own_hwnds={widget, detail_win}),
+            HWND_TOP,
+        )
+
+    def test_find_and_sync_desktop_owner_progman_and_workerw(self) -> None:
+        # Case 1: Windows 11 24H2 where Progman directly hosts SHELLDLL_DefView
+        fake_user32 = mock.MagicMock()
+        fake_user32.FindWindowW.return_value = 1001
+        fake_user32.FindWindowExW.side_effect = lambda parent, _after, cls, _t: (
+            5001 if (parent == 1001 and cls == "SHELLDLL_DefView") else 0
+        )
+        with mock.patch("gemini_monitor.win32_utils.IS_WINDOWS", True), mock.patch(
+            "gemini_monitor.win32_utils.ctypes.windll",
+            create=True,
+        ) as fake_windll:
+            fake_windll.user32 = fake_user32
+            self.assertEqual(find_desktop_owner_hwnd(), 1001)
+
+        # Case 2: Windows 10 / Win11 23H2 where a WorkerW window hosts SHELLDLL_DefView
+        fake_user32_w = mock.MagicMock()
+        fake_user32_w.FindWindowW.return_value = 1001
+
+        def find_ex(parent, after, cls, _t):
+            if parent is None and cls == "WorkerW":
+                return {0: 2001, 2001: 2002}.get(after or 0, 0)
+            if parent == 2002 and cls == "SHELLDLL_DefView":
+                return 5002
+            return 0
+
+        fake_user32_w.FindWindowExW.side_effect = find_ex
+        with mock.patch("gemini_monitor.win32_utils.IS_WINDOWS", True), mock.patch(
+            "gemini_monitor.win32_utils.ctypes.windll",
+            create=True,
+        ) as fake_windll:
+            fake_windll.user32 = fake_user32_w
+            self.assertEqual(find_desktop_owner_hwnd(), 2002)
+
+        # Case 3: sync_desktop_owner attaches once and detaches cleanly
+        owner_state = {"val": 0}
+        with mock.patch("gemini_monitor.win32_utils.IS_WINDOWS", True), mock.patch(
+            "gemini_monitor.win32_utils.find_desktop_owner_hwnd", return_value=2002
+        ), mock.patch(
+            "gemini_monitor.win32_utils._get_window_long_ptr",
+            side_effect=lambda _h, _i: owner_state["val"],
+        ), mock.patch(
+            "gemini_monitor.win32_utils._set_window_long_ptr",
+            side_effect=lambda _h, _i, v: owner_state.__setitem__("val", v),
+        ) as set_ptr:
+            sync_desktop_owner(999, True)
+            self.assertEqual(owner_state["val"], 2002)
+            # Second call when already attached is a no-op
+            sync_desktop_owner(999, True)
+            self.assertEqual(set_ptr.call_count, 1)
+            # Detach clears owner back to 0
+            sync_desktop_owner(999, False)
+            self.assertEqual(owner_state["val"], 0)
+            self.assertEqual(set_ptr.call_count, 2)
+
+    def test_desktop_z_order_ignores_transparent_and_win11_shell_overlays(self) -> None:
+        widget = 999
+        entries = [
+            WindowZEntry(1, "SearchHost", True, False, False, False, False, 800, 600),
+            WindowZEntry(2, "StartMenuExperienceHost", True, False, False, False, False, 700, 700),
+            WindowZEntry(3, "TaskListThumbnailWnd", True, False, False, False, False, 240, 160),
+            WindowZEntry(4, "ClickThroughOverlay", True, False, False, False, False, 1920, 1080, is_transparent=True),
+            WindowZEntry(5, "InvisibleOverlay", True, False, False, False, False, 1920, 1080, is_zero_alpha=True),
+            WindowZEntry(widget, "TkTopLevel", True, False, False, False, False, 440, 300, is_toolwindow=True),
+            WindowZEntry(30, "Progman", True, False, False, False, True, 1920, 1080),
+        ]
+        # None of those Win11 overlays should force the widget behind them
+        self.assertIsNone(compute_desktop_insert_after(entries, widget))
+
+    def test_place_widget_on_desktop_uses_noownerzorder_and_nocopybits(self) -> None:
+        widget = 999
+        fake_entries = [
+            WindowZEntry(10, "Chrome_WidgetWin_1", True, False, False, False, False, 1200, 800),
+            WindowZEntry(widget, "TkTopLevel", True, False, False, False, False, 440, 300, is_toolwindow=True),
+            WindowZEntry(30, "Progman", True, False, False, False, True, 1920, 1080),
+        ]
+        # Wait: widget at 999 is between Chrome (10) and Progman (30) -> returns None.
+        # Put widget BELOW Progman first so _set_win_pos must execute with 10 as target.
+        buried_entries = [fake_entries[0], fake_entries[2], fake_entries[1]]
+        with mock.patch("gemini_monitor.win32_utils.IS_WINDOWS", True), mock.patch(
+            "gemini_monitor.win32_utils.is_own_process_foreground", return_value=False
+        ), mock.patch("gemini_monitor.win32_utils.get_hwnd", return_value=widget), mock.patch(
+            "gemini_monitor.win32_utils.sync_desktop_owner"
+        ) as sync_owner, mock.patch(
+            "gemini_monitor.win32_utils._enumerate_windows_z", return_value=buried_entries
+        ), mock.patch(
+            "gemini_monitor.win32_utils._get_own_process_hwnds", return_value={widget}
+        ), mock.patch(
+            "gemini_monitor.win32_utils._set_win_pos"
+        ) as set_pos:
+            place_widget_on_desktop(object(), allow_while_own_focus=False)
+            sync_owner.assert_called_once_with(widget, True)
+            set_pos.assert_called_once_with(
+                widget,
+                10,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
+            )
 
 
 if __name__ == "__main__":

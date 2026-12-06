@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import tkinter as tk
 from typing import Callable, Dict, List, Optional
 
@@ -26,12 +27,18 @@ from .ui_theme import (
     get_theme,
 )
 from .win32_utils import (
+    DesktopWindowGuard,
     SystemTrayManager,
     apply_win11_style,
     apply_window_mode,
+    bring_widget_to_front,
     enable_dpi_awareness,
+    ensure_window_not_minimized,
+    get_hwnd,
+    get_virtual_screen_bounds,
+    is_own_process_foreground,
     is_windows_autostart_enabled,
-    send_window_to_bottom,
+    place_widget_on_desktop,
     set_windows_autostart,
 )
 
@@ -69,6 +76,13 @@ class GeminiTokenWidgetApp:
         self._drag_origin = (0, 0)
         self._pulse_phase = 0
         self._tray: Optional[SystemTrayManager] = None
+        self._user_hidden = False
+        self._peek_until = 0.0
+        self._last_geometry: Optional[str] = None
+        self._desktop_guard = DesktopWindowGuard(
+            is_guard_active_fn=self._is_desktop_guard_active,
+            on_desktop_restored=self._schedule_desktop_replace,
+        )
 
         self._hour_buttons: Dict[float, tk.Button] = {}
         self._widget_chart_buttons: Dict[str, tk.Button] = {}
@@ -95,9 +109,15 @@ class GeminiTokenWidgetApp:
 
         self._build_ui()
         self._position_widget()
-        apply_win11_style(self.root, rounded=True, dark_mode=t.is_dark)
-        apply_window_mode(self.root, self.config.window_mode)
+        apply_win11_style(
+            self.root, rounded=True, dark_mode=t.is_dark, exclude_from_peek=True
+        )
+        self._desktop_guard.attach(get_hwnd(self.root))
+        apply_window_mode(self.root, self.config.window_mode, allow_while_own_focus=False)
 
+        self.root.protocol(
+            "WM_DELETE_WINDOW", self.hide_to_tray if self.enable_tray else self.quit
+        )
         self.root.bind("<FocusOut>", self._on_focus_out)
 
         if self.enable_tray:
@@ -113,6 +133,8 @@ class GeminiTokenWidgetApp:
                 get_window_mode_fn=lambda: self.config.window_mode,
                 on_toggle_autostart=lambda: self.root.after(0, self.toggle_autostart),
                 is_autostart_fn=self.is_autostart_enabled,
+                on_show_widget=lambda: self.root.after(0, self.show_and_peek),
+                on_hide_widget=lambda: self.root.after(0, self.hide_to_tray),
             )
             self._tray.start()
 
@@ -131,22 +153,24 @@ class GeminiTokenWidgetApp:
         w = max(self._widget_width(), self.root.winfo_reqwidth())
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
+        v_left, v_top, v_right, v_bottom = get_virtual_screen_bounds(self.root)
         req_h = max(220, self.root.winfo_reqheight())
         if self.config.x is not None and self.config.y is not None:
-            x = max(0, min(self.config.x, sw - w - 8))
-            y = max(0, min(self.config.y, sh - req_h - 48))
+            x = max(v_left, min(self.config.x, v_right - w - 8))
+            y = max(v_top, min(self.config.y, v_bottom - req_h - 40))
         else:
             x = max(16, sw - w - 24)
             y = max(16, sh - req_h - 68)
-        self.root.geometry(f"{w}x{req_h}+{x}+{y}")
+        geom = f"{w}x{req_h}+{x}+{y}"
+        self._last_geometry = geom
+        self.root.geometry(geom)
 
     def reset_position(self) -> None:
         self.config.x = None
         self.config.y = None
         self._save_config()
         self._position_widget()
-        self.root.deiconify()
-        apply_window_mode(self.root, self.config.window_mode)
+        self.show_and_peek()
 
     def _build_ui(self) -> None:
         t: ThemePalette = get_theme(self.config.theme)
@@ -608,9 +632,34 @@ class GeminiTokenWidgetApp:
         self.config.y = self.root.winfo_y()
         self._save_config()
 
+    def _is_desktop_guard_active(self) -> bool:
+        return (
+            self.config.window_mode == "desktop"
+            and not self._user_hidden
+            and not self._stop_event.is_set()
+        )
+
+    def _schedule_desktop_replace(self) -> None:
+        if self._stop_event.is_set():
+            return
+        try:
+            self.root.after(0, self._reapply_desktop_zorder)
+        except tk.TclError:
+            pass
+
+    def _reapply_desktop_zorder(self) -> None:
+        if self._is_desktop_guard_active() and time.monotonic() >= self._peek_until:
+            place_widget_on_desktop(self.root, allow_while_own_focus=False)
+
     def _on_focus_out(self, _event=None) -> None:
         if self.config.window_mode == "desktop":
-            self.root.after(120, lambda: send_window_to_bottom(self.root))
+            self.root.after(140, self._drop_desktop_if_unfocused)
+
+    def _drop_desktop_if_unfocused(self) -> None:
+        if self.config.window_mode == "desktop" and not is_own_process_foreground():
+            self._peek_until = 0.0
+            if not self._user_hidden and self.root.state() != "withdrawn":
+                place_widget_on_desktop(self.root, allow_while_own_focus=False)
 
     def _metric_pill_label(self) -> str:
         return {
@@ -628,11 +677,19 @@ class GeminiTokenWidgetApp:
         self.trigger_refresh()
 
     def set_window_mode(self, mode: str) -> None:
+        self._user_hidden = False
+        self._peek_until = 0.0
         self.config.set_window_mode(mode)
         self._save_config()
+        if self.root.state() == "withdrawn":
+            self.root.deiconify()
         t = get_theme(self.config.theme)
         self._mode_btn.configure(text=self._mode_badge_text(), fg=self._mode_badge_color(t))
-        apply_window_mode(self.root, self.config.window_mode)
+        apply_win11_style(
+            self.root, rounded=True, dark_mode=t.is_dark, exclude_from_peek=True
+        )
+        self._desktop_guard.attach(get_hwnd(self.root))
+        apply_window_mode(self.root, self.config.window_mode, allow_while_own_focus=False)
         if self.settings_win.is_open():
             self.settings_win._sync_values()
 
@@ -710,28 +767,53 @@ class GeminiTokenWidgetApp:
         self._resize_to_fit()
 
     def _resize_to_fit(self) -> None:
+        if self.root.state() == "withdrawn":
+            return
         self.root.update_idletasks()
         w = max(self._widget_width(), self.root.winfo_reqwidth())
         req_h = max(145, self.root.winfo_reqheight())
-        x = self.root.winfo_x()
-        y = self.root.winfo_y()
-        self.root.geometry(f"{w}x{req_h}+{x}+{y}")
+        v_left, v_top, v_right, v_bottom = get_virtual_screen_bounds(self.root)
+        x = max(v_left, min(self.root.winfo_x(), v_right - w - 8))
+        y = max(v_top, min(self.root.winfo_y(), v_bottom - req_h - 32))
+        geom = f"{w}x{req_h}+{x}+{y}"
+        if geom != self._last_geometry:
+            self._last_geometry = geom
+            self.root.geometry(geom)
 
     def toggle_compact(self) -> None:
         self.config.compact_mode = not self.config.compact_mode
         self._save_config()
         self._apply_compact_state()
 
-    def toggle_visibility(self) -> None:
+    def show_and_peek(self) -> None:
+        """Ensure widget is deiconified, on-screen, and brought to front without taskbar icon."""
+        self._user_hidden = False
+        self._peek_until = time.monotonic() + 3.5 if self.config.window_mode == "desktop" else 0.0
         if self.root.state() == "withdrawn":
             self.root.deiconify()
-            t = get_theme(self.config.theme)
-            apply_win11_style(self.root, rounded=True, dark_mode=t.is_dark)
-            apply_window_mode(self.root, self.config.window_mode)
+        t = get_theme(self.config.theme)
+        self._resize_to_fit()
+        apply_win11_style(
+            self.root, rounded=True, dark_mode=t.is_dark, exclude_from_peek=True
+        )
+        self._desktop_guard.attach(get_hwnd(self.root))
+        if self.config.window_mode == "topmost":
+            apply_window_mode(self.root, "topmost")
         else:
-            self.root.withdraw()
+            self.root.attributes("-topmost", False)
+            bring_widget_to_front(self.root)
+
+    def toggle_visibility(self) -> None:
+        if self.root.state() == "withdrawn":
+            self.show_and_peek()
+        elif self.config.window_mode == "desktop" and not is_own_process_foreground():
+            self.show_and_peek()
+        else:
+            self.hide_to_tray()
 
     def hide_to_tray(self) -> None:
+        self._user_hidden = True
+        self._peek_until = 0.0
         self.root.withdraw()
 
     def open_details(self, tab: str = "sessions", select_key: Optional[str] = None) -> None:
@@ -758,7 +840,7 @@ class GeminiTokenWidgetApp:
     def _on_settings_applied(self, retheme: bool, refresh_data: bool) -> None:
         t = get_theme(self.config.theme)
         self.root.attributes("-alpha", self.config.opacity)
-        apply_window_mode(self.root, self.config.window_mode)
+        apply_window_mode(self.root, self.config.window_mode, allow_while_own_focus=False)
         if retheme:
             self._rebuild_ui()
             self.detail_win.rebuild_if_open()
@@ -779,14 +861,18 @@ class GeminiTokenWidgetApp:
         if hasattr(self, "_outer") and self._outer.winfo_exists():
             self._outer.destroy()
         self._build_ui()
-        apply_win11_style(self.root, rounded=True, dark_mode=t.is_dark)
-        apply_window_mode(self.root, self.config.window_mode)
+        apply_win11_style(
+            self.root, rounded=True, dark_mode=t.is_dark, exclude_from_peek=True
+        )
+        apply_window_mode(self.root, self.config.window_mode, allow_while_own_focus=False)
         if self._snapshot is not None:
             self._render_snapshot(self._snapshot)
         self.root.update_idletasks()
         w = max(self._widget_width(), self.root.winfo_reqwidth())
         req_h = max(145, self.root.winfo_reqheight())
-        self.root.geometry(f"{w}x{req_h}+{x}+{y}")
+        geom = f"{w}x{req_h}+{x}+{y}"
+        self._last_geometry = geom
+        self.root.geometry(geom)
 
     def trigger_refresh(self) -> None:
         self._force_poll_event.set()
@@ -821,8 +907,14 @@ class GeminiTokenWidgetApp:
             if self.detail_win.is_open():
                 self.detail_win.update_snapshot(latest)
 
-        if self.config.window_mode == "desktop":
-            send_window_to_bottom(self.root)
+        if not self._user_hidden and self.root.state() != "withdrawn":
+            ensure_window_not_minimized(self.root)
+            if self.config.window_mode == "desktop":
+                if is_own_process_foreground() or time.monotonic() < self._peek_until:
+                    pass
+                else:
+                    self._peek_until = 0.0
+                    place_widget_on_desktop(self.root, allow_while_own_focus=False)
 
         t = get_theme(self.config.theme)
         self._pulse_phase = (self._pulse_phase + 1) % 2
@@ -1095,6 +1187,10 @@ class GeminiTokenWidgetApp:
         self._save_config()
         if self._tray is not None:
             self._tray.stop()
+        try:
+            self._desktop_guard.detach()
+        except Exception:
+            pass
         try:
             self.root.quit()
             self.root.destroy()
